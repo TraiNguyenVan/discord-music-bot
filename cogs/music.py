@@ -21,9 +21,13 @@ from recommender.client import RecommenderClient
 # last user pick first, then the playing/last-played track), so the queue
 # adapts to what the room actually listens to.
 MIX_BATCH = 25              # mix listing page size (one request either way)
-AUTO_BUFFER_TARGET = 8      # keep ~this many autoplay tracks buffered
+AUTO_BUFFER_TARGET = 8      # keep ~this many autoplay tracks buffered (normal)
 AUTO_TOPUP_AT = 3           # top up when the auto segment drops below this
 AUTO_MAX = 16               # hard cap on the auto segment (mix-button floods)
+# Phase 3 UX — the autoplay buffer knob: /autoplay depth:chill|normal|marathon.
+# The target is room state (not a constant), so one knob press changes how deep
+# every later fill tops the buffer. The panel/web label shows name + number.
+AUTO_MODES = {"chill": 4, "normal": AUTO_BUFFER_TARGET, "marathon": AUTO_MAX}
 USER_SEED_WINDOW = 1800.0   # a user pick steers autoplay seeding for 30 minutes
 AUTO_RETRY_DELAYS = (30.0, 60.0, 120.0)  # ladder after failed fetches (capped)
 AUTO_DRY_RETRY_DELAY = 45.0 # a dry seed rotates to the next candidate after this
@@ -46,6 +50,7 @@ class Track:
     resolved_at: float = 0.0  # epoch of last successful deep stream resolve
     from_mix: bool = False  # True if queued by autoplay; False if added by a user
     live_status: str = ""  # flat-listing liveness flag — the recommender demotes lives (P6)
+    seeded_from: str = ""  # Phase 3 UX: title of the mix seed that spawned this track (lineage)
     qid: str = field(default_factory=lambda: secrets.token_hex(6))
     # stable row id for the web picker: remove/jump target the qid, never the
     # list index — in a shared queue the index can change between render and tap.
@@ -172,6 +177,8 @@ class GuildState:
     mix_session_id: int = 0  # incremented on _reset_state to invalidate in-flight fetches
     guild_id: int = 0  # stamped by Music.state() — event hooks need it without extra plumbing
     fill_count: int = 0  # successful autoplay fills — ticks the explore/exploit clock (P5)
+    auto_target: int = AUTO_BUFFER_TARGET  # buffer depth knob (AUTO_MODES values)
+    uploader_ban: set[str] = field(default_factory=set)  # 🚫 not-this session bans (autoplay suggestions only)
 
     @property
     def qtotal(self) -> int:
@@ -218,6 +225,15 @@ def autoplay_label(st: GuildState) -> str:
     }.get(st.auto_status, "ON")
 
 
+def _auto_depth_name(target: int) -> str:
+    """The knob's name for a buffer depth ('chill'/'normal'/'marathon'), or
+    the bare number for custom targets."""
+    for name, n in AUTO_MODES.items():
+        if n == target:
+            return name
+    return str(target)
+
+
 def _event(guild_id: int | str, msg: str):
     print(f"[event] guild={guild_id} {msg}", flush=True)
 
@@ -226,7 +242,8 @@ def now_status(st: GuildState) -> dict:
     """Sync snapshot for the web picker: pause state + frozen-while-paused
     elapsed + the actual queue list (always present, even when idle)."""
     queue = [
-        {"title": t.title, "duration": t.duration, "requester": t.requester, "qid": t.qid}
+        {"title": t.title, "duration": t.duration, "requester": t.requester, "qid": t.qid,
+         "seeded_from": t.seeded_from}
         for t in (*st.user_queue, *st.auto_queue)[:10]
     ]
     base: dict = {
@@ -239,6 +256,7 @@ def now_status(st: GuildState) -> dict:
         "volume": int(st.volume * 100),
         "autoplay": st.autoplay,
         "auto_status": st.auto_status if st.autoplay else "off",
+        "auto_depth": _auto_depth_name(st.auto_target),
     }
     if st.current is None or not st.started_at:
         return base
@@ -493,11 +511,13 @@ class QueueMixView(discord.ui.View):
     """One-shot button to queue the rest of a radio mix (RD...).
     Mirrors PlaylistNextView but for the generated mix URL."""
 
-    def __init__(self, cog: "Music", guild_id: int, mix_url: str, timeout: float = 1800):
+    def __init__(self, cog: "Music", guild_id: int, mix_url: str,
+                 mix_title: str = "", timeout: float = 1800):
         super().__init__(timeout=timeout)
         self.cog = cog
         self.guild_id = guild_id
         self.mix_url = mix_url
+        self.mix_title = mix_title  # seed lineage (plan §UX)
         self.birth = int(time.time())
 
         self.btn = discord.ui.Button(
@@ -534,7 +554,7 @@ class QueueMixView(discord.ui.View):
 
         # shared autoplay filter: the seed itself + already-queued/played
         # tracks never re-enter the queue from a mix path (dupes fixed)
-        tracks = self.cog._filter_auto_candidates(st, entries, seed)
+        tracks = self.cog._filter_auto_candidates(st, entries, seed, self.mix_title)
         if not tracks:
             self.btn.disabled = True
             self.btn.label = "✅ End of mix"
@@ -668,7 +688,7 @@ class AddSongModal(discord.ui.Modal, title="Add music"):
             self.cog._autoplay_check(inter.guild.id, "panel-mix-single")  # type: ignore
             vid = _video_id(single.webpage_url)
             mix_url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}" if vid else q
-            view = QueueMixView(self.cog, inter.guild.id, mix_url)  # type: ignore
+            view = QueueMixView(self.cog, inter.guild.id, mix_url, single.title)  # type: ignore
             _event(inter.guild.id, f"panel-add radio-mix-single title={single.title!r} by={inter.user}")  # type: ignore
             if was_idle:
                 await self.cog._play_next(inter.guild)  # type: ignore
@@ -700,7 +720,10 @@ class MusicPanelView(discord.ui.View):
             st = cog.state(guild_id)
             for child in self.children:
                 if isinstance(child, discord.ui.Button) and child.custom_id == "music:autoplay":
-                    child.label = f"🔮 Autoplay: {'ON' if st.autoplay else 'OFF'}"
+                    label = f"🔮 Autoplay: {'ON' if st.autoplay else 'OFF'}"
+                    if st.autoplay:
+                        label += f" — {_auto_depth_name(st.auto_target)} ({st.auto_target})"
+                    child.label = label
                     child.style = discord.ButtonStyle.success if st.autoplay else discord.ButtonStyle.secondary
 
     async def _ack(self, inter: discord.Interaction) -> bool:
@@ -812,6 +835,17 @@ class MusicPanelView(discord.ui.View):
         await inter.followup.send(
             f"🔮 Autoplay is now **{'ON' if st.autoplay else 'OFF'}**.", ephemeral=True
         )
+
+    @discord.ui.button(label="🚫 Nothing like this", style=discord.ButtonStyle.danger, custom_id="music:notthis", row=2)
+    async def notthis(self, inter: discord.Interaction, _btn: discord.ui.Button):
+        """Phase 3 UX: reject what's playing — skip it, ban its channel from
+        autoplay suggestions for the session, sweep it from the buffer. The
+        skip itself also teaches the recommender (P4)."""
+        if not await self._ack(inter):
+            return
+        msg = await self.cog._do_notthis(inter.guild, inter.user)  # type: ignore
+        await self.cog._update_panel(inter.guild.id)  # type: ignore
+        await inter.followup.send(msg, ephemeral=True)
 
 
 class Music(commands.Cog):
@@ -1224,12 +1258,29 @@ class Music(commands.Cog):
             await self._update_panel(guild_id)
             return True, f"🔮 Autoplay is now **{'ON' if st.autoplay else 'OFF'}**."
         if action == "autoplay_set":
+            # mode: on/off · depth: chill/normal/marathon (either, or both)
             mode = str(params.get("mode", "")).strip().lower()
-            if mode not in ("on", "off"):
+            depth = str(params.get("depth", "")).strip().lower()
+            if mode and mode not in ("on", "off"):
                 return False, "mode must be on/off."
-            self._set_autoplay(guild_id, mode == "on", by=str(user_id))
+            msgs: list[str] = []
+            if mode:
+                self._set_autoplay(guild_id, mode == "on", by=str(user_id))
+                msgs.append(f"🔮 Autoplay is now **{'ON' if st.autoplay else 'OFF'}**.")
+            if depth:
+                ok, dmsg = self._set_auto_depth(guild_id, depth, by=str(user_id))
+                if not ok:
+                    return False, dmsg
+                msgs.append(dmsg)
+            if not msgs:
+                return False, "mode must be on/off, depth chill/normal/marathon."
             await self._update_panel(guild_id)
-            return True, f"🔮 Autoplay is now **{'ON' if st.autoplay else 'OFF'}**."
+            return True, " ".join(msgs)
+        if action == "notthis":
+            # mirrors the panel's 🚫 button: works on whatever is playing
+            msg = await self._do_notthis(guild, member)
+            await self._update_panel(guild_id)
+            return True, msg
         if action == "remove":
             index = self._qid_index(st, params.get("qid"))
             if index is None:
@@ -1341,7 +1392,7 @@ class Music(commands.Cog):
             entries = await self._get_mix_entries(vid)
         except Exception as e:  # noqa: BLE001
             return False, f"❌ Failed fetching mix: `{e}`"
-        tracks = self._filter_auto_candidates(st, entries, vid)
+        tracks = self._filter_auto_candidates(st, entries, vid, seed.title)
         if not tracks:
             return False, "No more tracks found in mix."
         channel = self._web_fallback_channel(guild, guild_id, user_id, member)
@@ -1366,7 +1417,7 @@ class Music(commands.Cog):
         items = [
             {"index": start + i + 1, "title": t.title, "duration": t.duration,
              "requester": t.requester, "uploader": t.uploader, "from_auto": t.from_mix,
-             "qid": t.qid}
+             "seeded_from": t.seeded_from, "qid": t.qid}
             for i, t in enumerate(tracks[start:start + per])
         ]
         total_pages = max(1, math.ceil(len(tracks) / per)) if tracks else 1
@@ -1737,6 +1788,22 @@ class Music(commands.Cog):
             # last played track, so "autoplay ON" never means a silent bot.
             self._autoplay_check(guild_id, "autoplay-on")
 
+    def _set_auto_depth(self, guild_id: int, depth: str,
+                        by: str | None = None) -> tuple[bool, str]:
+        """The buffer knob (plan §UX): chill 4 · normal 8 · marathon 16.
+        Room state, not a constant — every later fill tops up to it. The
+        check is idempotent: marathon won't flood an existing buffer, it
+        just deepens the next refill."""
+        depth = (depth or "").strip().lower()
+        if depth not in AUTO_MODES:
+            return False, "Depth must be chill, normal or marathon."
+        st = self.state(guild_id)
+        st.auto_target = AUTO_MODES[depth]
+        _event(guild_id, f"autoplay depth={depth} target={st.auto_target}"
+              + (f" by={by}" if by else ""))
+        self._autoplay_check(guild_id, "auto-depth")
+        return True, f"🔮 Autoplay depth: **{depth}** ({st.auto_target} buffered)."
+
     # ---------- autoplay engine ----------
 
     def _autoplay_wanted(self, st: GuildState) -> bool:
@@ -1837,10 +1904,14 @@ class Music(commands.Cog):
         self._mix_cache[seed_id] = (now, entries)
         return entries
 
-    def _filter_auto_candidates(self, st: GuildState, entries: list[dict], seed_id: str | None) -> list[Track]:
+    def _filter_auto_candidates(self, st: GuildState, entries: list[dict],
+                                seed_id: str | None, seed_title: str = "") -> list[Track]:
         """The one dedupe gate for every autoplay-path addition: drops the
         seed itself, anything already queued, anything played/skipped/removed
-        this session, and intra-batch duplicates."""
+        this session, intra-batch duplicates, and anything from a channel
+        the room banned with 🚫 not-this this session. Surviving tracks are
+        stamped with the seed's title — the lineage /queue and the web picker
+        show (plan §UX: seed lineage)."""
         bot_user = self.bot.user
         if bot_user is None:
             return []
@@ -1860,10 +1931,14 @@ class Music(commands.Cog):
             vid = d.get("id") or _video_id(d.get("webpage_url") or d.get("url") or "")
             if not vid or vid == seed_id or vid in seen or vid in st.played_ids:
                 continue
+            uploader = str(d.get("channel") or d.get("uploader") or "?")
+            if uploader in st.uploader_ban:
+                continue
             track = self._to_track(d, bot_user, flat=True)
             if track:
                 track.from_mix = True
                 track.requester = "🔮 Autoplay"
+                track.seeded_from = seed_title
                 survivors.append(track)
                 seen.add(vid)
         return survivors
@@ -1905,9 +1980,10 @@ class Music(commands.Cog):
         return dropped
 
     async def _autoplay_fill(self, guild_id: int, seed_id: str, seed_title: str):
-        """Top the auto segment up to AUTO_BUFFER_TARGET from the seed's radio
-        mix, sliced to target (small buffer = the next fill reflects the
-        latest taste signal instead of one giant stale tail).
+        """Top the auto segment up to the room's buffer depth (st.auto_target,
+        the chill/normal/marathon knob; default AUTO_BUFFER_TARGET) from the
+        seed's radio mix, sliced to target (small buffer = the next fill
+        reflects the latest taste signal instead of one giant stale tail).
         Post-fetch guards make a Stop/toggle/loop-change mid-flight harmless,
         and idleness is re-validated at insertion time so a fill can never
         hijack a paused or playing track. Background task: never blocks the
@@ -1956,11 +2032,11 @@ class Music(commands.Cog):
             st.auto_status = "ok"
             return
 
-        needed = AUTO_BUFFER_TARGET - len(st.auto_queue)
+        needed = st.auto_target - len(st.auto_queue)  # the knob decides the depth
         if needed <= 0:
             st.auto_status = "ok"
             return
-        survivors = self._filter_auto_candidates(st, entries, seed_id)
+        survivors = self._filter_auto_candidates(st, entries, seed_id, seed_title)
         # P4+P6: let the recommender reorder the survivors (uploader
         # reputation, junk heuristics) and drop burned candidates. Failure
         # → None → survivors keep the bot's dedupe-only order (today's
@@ -2353,6 +2429,50 @@ class Music(commands.Cog):
                                title=track.title, uploader=track.uploader,
                                duration=track.duration)
 
+    async def _do_notthis(self, guild: discord.Guild, member) -> str:
+        """🚫 Nothing like this (plan §UX): the room rejects what's playing.
+        One press = four effects —
+          1. bans the current track's channel from autoplay SUGGESTIONS for
+             this session (manual adds still work, like played_ids),
+          2. sweeps that channel's tracks already sitting in the autoplay
+             buffer (each counts as a skip for the recommender, same rule
+             as /remove of an autoplay track),
+          3. skips the current track (its own skip event feeds P4 — so the
+             rejection outlives the session too),
+          4. tops the buffer back up with ban-respecting tracks.
+        User picks are never touched: the ban steers suggestions, not people."""
+        st = self.state(guild.id)
+        cur = st.current
+        if cur is None:
+            return "Nothing is playing to reject."
+        uploader = cur.uploader
+        known = bool(uploader) and uploader != "?"
+        swept = 0
+        if known:
+            st.uploader_ban.add(uploader)
+            keep: list[Track] = []
+            for t in st.auto_queue:
+                if t.uploader == uploader:
+                    vid = _video_id(t.webpage_url)
+                    if vid:
+                        st.played_ids.append(vid)
+                        self.rec.record_bg(guild.id, "skip", video_id=vid,
+                                           title=t.title, uploader=t.uploader,
+                                           duration=t.duration)
+                    swept += 1
+                else:
+                    keep.append(t)
+            st.auto_queue[:] = keep
+        _event(guild.id, f"notthis uploader={uploader!r} swept={swept} by={member}")
+        msg = await self._do_skip(guild, member)
+        self._autoplay_check(guild.id, "notthis")
+        if not known:
+            return msg
+        note = f"🚫 Not this — no more from **{uploader}** this session."
+        if swept:
+            note += f" (swept {swept} queued track{'s' if swept != 1 else ''})"
+        return note
+
     def _set_paused(self, st: GuildState, vc, paused: bool):
         """Flip pause state, freezing/shifting started_at so elapsed timestamps
         stay synced (panel progress bar + web picker) across pauses."""
@@ -2532,7 +2652,7 @@ class Music(commands.Cog):
             self._autoplay_check(inter.guild.id, "play-mix-single")  # type: ignore
             vid = _video_id(single.webpage_url)
             mix_url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}" if vid else query
-            view = QueueMixView(self, inter.guild.id, mix_url)  # type: ignore
+            view = QueueMixView(self, inter.guild.id, mix_url, single.title)  # type: ignore
             _event(inter.guild.id, f"play-radio-mix-single title={single.title!r} by={inter.user}")  # type: ignore
             if was_idle:
                 await self._play_next(inter.guild)  # type: ignore
@@ -2675,21 +2795,31 @@ class Music(commands.Cog):
         await self._update_panel(inter.guild.id)  # type: ignore
         await inter.response.send_message("⏹ Stopped and left.")
 
-    @app_commands.command(name="queue", description="Show the queue")
-    @app_commands.describe(page="Page number (10 per page)")
-    async def queue(self, inter: discord.Interaction, page: int = 1):
-        st = self.state(inter.guild.id)  # type: ignore
+    def _queue_lines(self, st: GuildState, page: int = 1, per: int = 10) -> list[str]:
+        """The /queue + panel queue rendering (factored so the harness can
+        assert on it). Autoplay rows carry their seed lineage (plan §UX):
+        '— 🔮 Autoplay (mix of "Song B")'."""
         lines = []
         if st.current:
             lines.append(f"**Now:** {st.current.title} (`{fmt_duration(st.current.duration)}`)")
         tracks = [*st.user_queue, *st.auto_queue]
-        start = (max(page, 1) - 1) * 10
-        for i, t in enumerate(tracks[start:start + 10], start=start + 1):
-            lines.append(f"`{i}.` {t.title} (`{fmt_duration(t.duration)}`) — {t.requester}")
+        start = (max(page, 1) - 1) * per
+        for i, t in enumerate(tracks[start:start + per], start=start + 1):
+            who = t.requester
+            if t.seeded_from:
+                who = f'{who} (mix of "{t.seeded_from}")'
+            lines.append(f"`{i}.` {t.title} (`{fmt_duration(t.duration)}`) — {who}")
+        return lines
+
+    @app_commands.command(name="queue", description="Show the queue")
+    @app_commands.describe(page="Page number (10 per page)")
+    async def queue(self, inter: discord.Interaction, page: int = 1):
+        st = self.state(inter.guild.id)  # type: ignore
+        tracks = [*st.user_queue, *st.auto_queue]
         total_pages = max(1, math.ceil(len(tracks) / 10)) if tracks else 1
         em = discord.Embed(
             title=f"📜 Queue (page {page}/{total_pages})",
-            description="\n".join(lines) or "Queue is empty.",
+            description="\n".join(self._queue_lines(st, page)) or "Queue is empty.",
             colour=discord.Colour.blurple(),
         )
         try:
@@ -2768,16 +2898,34 @@ class Music(commands.Cog):
         await self._update_panel(inter.guild.id)  # type: ignore
 
     @app_commands.command(name="autoplay", description="Toggle or set YouTube Up Next autoplay")
-    @app_commands.describe(mode="on or off (leave empty to toggle)")
+    @app_commands.describe(mode="on or off (leave empty to toggle)",
+                           depth="buffer depth: chill (4) · normal (8) · marathon (16)")
     @app_commands.choices(mode=[
         app_commands.Choice(name="on", value="on"),
         app_commands.Choice(name="off", value="off"),
     ])
-    async def autoplay(self, inter: discord.Interaction, mode: str | None = None):
+    @app_commands.choices(depth=[
+        app_commands.Choice(name="chill (4)", value="chill"),
+        app_commands.Choice(name="normal (8)", value="normal"),
+        app_commands.Choice(name="marathon (16)", value="marathon"),
+    ])
+    async def autoplay(self, inter: discord.Interaction,
+                       mode: str | None = None, depth: str | None = None):
         st = self.state(inter.guild.id)  # type: ignore
-        self._set_autoplay(inter.guild.id, (not st.autoplay) if mode is None else mode == "on", by=str(inter.user))  # type: ignore
+        parts = []
+        if depth:
+            ok, msg = self._set_auto_depth(inter.guild.id, depth, by=str(inter.user))  # type: ignore
+            parts.append(msg if ok else f"⚠️ {msg}")
+        # bare /autoplay = toggle (legacy). A depth-only call must NOT flip
+        # the switch — the knob works with autoplay on or off.
+        if mode is not None or not depth:
+            self._set_autoplay(inter.guild.id, (not st.autoplay) if mode is None else mode == "on", by=str(inter.user))  # type: ignore
+            state = f"**{'ON' if st.autoplay else 'OFF'}**"
+            if st.autoplay:
+                state += f" — {_auto_depth_name(st.auto_target)} ({st.auto_target})"
+            parts.append(f"🔮 Autoplay is now {state}.")
         await self._update_panel(inter.guild.id)  # type: ignore
-        await inter.response.send_message(f"🔮 Autoplay is now **{'ON' if st.autoplay else 'OFF'}**.")
+        await inter.response.send_message(" ".join(parts))
 
     async def _send_picker_link(self, inter: discord.Interaction):
         """Ephemeral fresh picker link (per-tap token). Shared by the panel's

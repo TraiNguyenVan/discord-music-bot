@@ -49,6 +49,8 @@ export interface QueueItem {
   requester: string
   uploader: string | null
   from_auto: boolean
+  /** Autoplay rows only: the title of the mix seed that spawned this track. */
+  seeded_from?: string
   qid: string
 }
 
@@ -69,7 +71,7 @@ export interface NowResponse {
 export interface ControlResponse {
   ok: true
   message: string
-  /** Piggybacked fresh state for loop/loop_set/volume_set/volume_delta/autoplay/autoplay_set/jump. */
+  /** Piggybacked fresh state for loop/loop_set/volume/volume_set/volume_delta/autoplay/autoplay_set/notthis/jump. */
   now?: NowState
 }
 

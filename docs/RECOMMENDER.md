@@ -20,8 +20,15 @@ bot (cogs/music.py)                    recommender service
   _note_user_seed ── pick ──┐
   _after clean finish ─play─┤           app.py      FastAPI endpoints
   _do_skip/_remove_at ─skip─┼─HTTP──▶   engine.py   pure fold: events → taste state
-  _autoplay_fill ◀──rank/seed────────  store.py    sqlite event log (source of truth)
+  _do_notthis ──── skip ×N ─┤           store.py    sqlite event log (source of truth)
+  _autoplay_fill ◀──rank/seed────────
 ```
+
+Skip-event sources: an explicit `/skip` (either branch), removing an
+autoplay track (`/remove`, web remove — the room rejected a suggestion),
+and the 🚫 **Nothing like this** button, which counts as one skip for the
+audible rejection plus one per swept queued track of the same channel — an
+explicit "no" is the strongest signal the room can send.
 
 - The **event log is the source of truth**. Taste state is a pure fold of
   the events (`engine.apply_event`), rebuilt from the log on startup —
@@ -94,11 +101,12 @@ bot side `[event] autoplay-rank demoted=… dropped=…` and
 - `tests/recommender_test.py` — Seam A: the real app over a real sqlite
   file via TestClient. P4/P6 formulas, P5 exploration, video exclusions,
   persistence replay, retention, wipe.
-- `tests/queue_sim.py` S19–S23 — Seam B: the real bot + real client + real
+- `tests/queue_sim.py` S19–S26 — Seam B: the real bot + real client + real
   service over real HTTP. Telemetry flows (one event per interaction),
   skip-streak demotion end-to-end, explore/exploit fill seeds, junk
-  ranking, and the service-down fallback (identical to pre-Phase-3
-  behavior).
+  ranking, the service-down fallback (identical to pre-Phase-3 behavior),
+  and the UX layer: 🚫 not-this (skip + session ban + sweep), seed lineage
+  in `/queue` + web payloads, and the buffer-depth knob.
 
 ```sh
 python3 -m venv /tmp/simvenv

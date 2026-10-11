@@ -34,6 +34,57 @@ interface QueueViewData {
   moreNote: string | null
 }
 
+/** Autoplay rows name the mix that spawned them — provenance, kept quiet in
+ * the secondary line (plan §UX: seed lineage). */
+function lineageSub(requester: string, seededFrom: string | undefined, duration: number): string {
+  const parts = [noEmoji(requester || '?')]
+  if (seededFrom) parts.push(`mix of “${noEmoji(seededFrom)}”`)
+  if (duration) parts.push(fmtDur(duration))
+  return parts.join(' · ')
+}
+
+/** The buffer-depth knob (plan §UX): the segments sit right under "Up next",
+ * next to the count they control. Numbers are part of the visible label so
+ * the control explains itself. */
+const AUTO_DEPTHS = [
+  { key: 'chill', n: 4 },
+  { key: 'normal', n: 8 },
+  { key: 'marathon', n: 16 },
+] as const
+
+function DepthControl({
+  now,
+  pending,
+  onControl,
+}: {
+  now: NowState | null
+  pending: ReadonlySet<string>
+  onControl: (key: string, action: ControlAction, params?: ControlParams) => void
+}) {
+  const active = now?.auto_depth ?? 'normal'
+  return (
+    <div className="depthrow" role="group" aria-label="Autoplay buffer depth">
+      {AUTO_DEPTHS.map(({ key, n }) => (
+        <button
+          key={key}
+          type="button"
+          className="depthseg"
+          aria-pressed={active === key}
+          aria-label={`Autoplay depth: ${key} — keep about ${n} queued`}
+          title={`${key} (about ${n} queued)`}
+          disabled={pending.has(`depth:${key}`)}
+          onClick={() => onControl(`depth:${key}`, 'autoplay_set', { depth: key })}
+        >
+          {key}
+          <span className="depthseg-num tnum" aria-hidden="true">
+            {n}
+          </span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
 /** Cheap path: the /api/now snapshot carries the first 10 rows. */
 function buildFromNow(now: NowState | null): QueueViewData {
   const q = now?.queue ?? []
@@ -42,7 +93,7 @@ function buildFromNow(now: NowState | null): QueueViewData {
     key: t.qid || `idx-${i}`,
     index: i + 1,
     title: noEmoji(t.title),
-    sub: `${noEmoji(t.requester || '?')}${t.duration ? ` · ${fmtDur(t.duration)}` : ''}`,
+    sub: lineageSub(t.requester, t.seeded_from, t.duration),
     target: t.qid ? { qid: t.qid } : { index: i + 1 },
   }))
   return {
@@ -63,7 +114,7 @@ function buildFromPage(j: QueuePage): QueueViewData {
     key: t.qid || `idx-${t.index}`,
     index: t.index,
     title: noEmoji(t.title),
-    sub: `${noEmoji(t.requester || '?')}${t.duration ? ` · ${fmtDur(t.duration)}` : ''}`,
+    sub: lineageSub(t.requester, t.seeded_from, t.duration),
     target: t.qid ? { qid: t.qid } : { index: t.index },
   }))
   const total = j.total
@@ -149,6 +200,8 @@ export function QueuePanel({
             </button>
           </div>
         </div>
+
+        <DepthControl now={now} pending={pending} onControl={onControl} />
 
         <div className="qlist">
           {view.currentTitle && <p className="nowline">{view.currentTitle}</p>}

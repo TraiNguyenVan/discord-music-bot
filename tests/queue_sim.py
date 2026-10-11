@@ -18,7 +18,8 @@ The service's own API suite (Seam A) needs pytest + httpx as well:
     /tmp/simvenv/bin/python -m pytest tests/recommender_test.py -q
 
 Exit code 0 = all scenarios green. Add a scenario for every queue/autoplay
-change (see docs/PHASE3_PLAN.md for the planned ones).
+change — docs/PHASE3_PLAN.md §"How to test" lists the shipped Phase 3 ones
+(S19-S26).
 """
 import asyncio
 import re
@@ -1138,6 +1139,11 @@ async def s21_rec_explore_exploit(h):
             break
     report("S21a: the 5th fill seeds from a PAST PICK, not the default (Song C)",
            explored in (A, B), f"explored_seed={explored}")
+    await h.quiesce(guild)
+    seeded = {t.seeded_from for t in st.auto_queue}
+    report("S21c: the explored fill's tracks carry the EXPLORED seed's lineage",
+           seeded & {"Song A", "Song B"} and not seeded & {"Song C"},
+           f"lineage={sorted(seeded)}")
 
     # exploit: clock reset -> the default (freshest user pick) again
     st.fill_count = 0
@@ -1213,6 +1219,123 @@ async def s23_rec_down_fallback(h):
     h.cleanup(guild)
 
 
+async def s24_notthis(h):
+    header("S24 — 🚫 Nothing like this: skip, session-ban the uploader, sweep the buffer")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A = "AAAAAAAAA01"
+    bad = [f"bad{i}BADxxxxx0" for i in range(4)]
+    fine = [f"okc{i}OKCxxxxx0" for i in range(4)]
+    bad_spec = {"uploader": "Bad Chan", "channel": "Bad Chan"}
+    fine_spec = {"uploader": "Fine Chan", "channel": "Fine Chan"}
+    h.db.add_video(A, "Song A")
+    h.db.add_mix(A, vids=bad + fine, entry_specs=[bad_spec] * 4 + [fine_spec] * 4)
+    # the dry-rotate target for the post-ban refill (like S20)
+    h.db.add_mix(fine[1], vids=["bad9BADxxxxx0", "okc9OKCxxxxx0"],
+                 entry_specs=[bad_spec, fine_spec])
+    h.attach_rec(h.rec_url)
+
+    await h.play_single(guild, member, A, "Song A")
+    await h.advance(guild)            # Song A finishes; bad[0] now playing
+    st.last_skip_at = 0               # not-this right after a natural finish
+    msg = await h.cog._do_notthis(guild, member)
+    await h.quiesce(guild)            # the skip's after-chain pops the next track
+    report("S24a: current skipped, uploader session-banned, their queued tracks swept",
+           st.uploader_ban == {"Bad Chan"}
+           and all(t.uploader != "Bad Chan" for t in st.auto_queue)
+           and st.current is not None and st.current.uploader == "Fine Chan"
+           and len(st.auto_queue) == 3 and "Bad Chan" in msg,
+           f"ban={st.uploader_ban} current={st.current.uploader if st.current else None} "
+           f"auto={[t.uploader for t in st.auto_queue]} msg={msg!r}")
+    await h.cog.rec.wait_pending()
+    stats = await rec_stats(h.rec_url, guild.id)
+    ups = {u["uploader"]: u for u in stats["uploaders"]}
+    report("S24b: the rejection reaches the recommender (skip + swept removals)",
+           ups["Bad Chan"]["skips"] == 4 and ups["Bad Chan"]["plays"] == 0,
+           f"bad={ups.get('Bad Chan')}")
+    # the NEXT fill: A's mix is dry (all seen) -> rotates to fine[1]'s mix, where
+    # the ban is a hard drop at the gate — Bad Chan must not come back
+    await h.advance(guild)
+    await h.quiesce(guild)
+    up = [t.uploader for t in st.auto_queue]
+    report("S24c: the ban holds across fills — no Bad Chan in any later buffer",
+           all(u != "Bad Chan" for u in up) and "okc9OKCxxxxx0" in h.auto_vids(guild),
+           f"auto_uploaders={up}")
+    h.cleanup(guild)
+
+
+async def s25_seed_lineage(h):
+    header("S25 — seed lineage: autoplay rows remember which mix spawned them")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A, B = "AAAAAAAAA01", "BBBBBBBBB02"
+    h.db.add_video(A, "Song A")
+    h.db.add_mix(A, n=24)
+    h.db.add_video(B, "Song B")
+
+    await h.play_single(guild, member, A, "Song A")   # fill seeded from Song A
+    await h.play_single(guild, member, B, "Song B")   # a user pick: no lineage
+    await h.advance(guild)
+    report("S25a: autoplay tracks carry the seed's title; user picks don't",
+           all(t.seeded_from == "Song A" for t in st.auto_queue)
+           and (not st.user_queue or st.user_queue[0].seeded_from == ""),
+           f"auto={[t.seeded_from for t in st.auto_queue[:3]]}")
+    lines = h.cog._queue_lines(st, 1)
+    auto_line = next(l for l in lines if "Autoplay (mix of" in l)
+    user_line = next(l for l in lines if "Song B" in l and "mix of" not in l)
+    report("S25b: /queue renders the lineage on autoplay rows only",
+           'Autoplay (mix of "Song A")' in auto_line and "mix of" not in user_line,
+           f"auto={auto_line!r}")
+    page = h.cog.web_queue_page(guild.id)
+    web_seeded = [i.get("seeded_from") for i in page["items"] if i["from_auto"]]
+    snap = M.now_status(st)
+    now_seeded = [q.get("seeded_from") for q in snap["queue"]]
+    report("S25c: web payloads expose seeded_from (queue page + now snapshot)",
+           web_seeded and all(s == "Song A" for s in web_seeded)
+           and "Song A" in now_seeded,
+           f"page={web_seeded[:3]} now={now_seeded[:3]}")
+    h.cleanup(guild)
+
+
+async def s26_auto_depth(h):
+    header("S26 — autoplay buffer knob: chill 4 · normal 8 · marathon 16")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A = "AAAAAAAAA01"
+    h.db.add_video(A, "Song A")
+    h.db.add_mix(A, n=24)   # 23 usable entries: enough for a marathon fill
+
+    await h.play_single(guild, member, A, "Song A")   # default depth: normal
+    await h.quiesce(guild)
+    report("S26a: default depth is normal (target 8)",
+           st.auto_target == M.AUTO_BUFFER_TARGET == 8 and len(st.auto_queue) == 8,
+           f"target={st.auto_target} auto={len(st.auto_queue)}")
+    ok, msg = h.cog._set_auto_depth(guild.id, "marathon")
+    report("S26b: /autoplay depth:marathon — next fill tops the buffer to 16",
+           ok and st.auto_target == 16,
+           f"ok={ok} target={st.auto_target} msg={msg!r}")
+    for _ in range(6):
+        await h.advance(guild)   # drain 8 -> 2 -> refill adds 14
+    await h.quiesce(guild)
+    report("S26c: marathon actually fills to 16 (and respects the cap)",
+           len(st.auto_queue) == 16, f"auto={len(st.auto_queue)}")
+    h.cog._set_auto_depth(guild.id, "chill")
+    for _ in range(14):
+        await h.advance(guild)   # drain 16 -> 2 -> refill adds only 2
+    await h.quiesce(guild)
+    report("S26d: chill brings fills back down to 4",
+           st.auto_target == 4 and len(st.auto_queue) == 4,
+           f"target={st.auto_target} auto={len(st.auto_queue)}")
+    bad = h.cog._set_auto_depth(guild.id, "huh")
+    view = M.MusicPanelView(h.cog, guild.id)
+    label = next(c.label for c in view.children
+                 if getattr(c, "custom_id", "") == "music:autoplay")
+    report("S26e: unknown depths rejected; the panel label shows the mode",
+           bad[0] is False and "chill (4)" in label and M._auto_depth_name(16) == "marathon",
+           f"bad={bad} label={label!r}")
+    h.cleanup(guild)
+
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
@@ -1250,6 +1373,9 @@ async def main():
         s21_rec_explore_exploit,
         s22_rec_survivor_ranking,
         s23_rec_down_fallback,
+        s24_notthis,
+        s25_seed_lineage,
+        s26_auto_depth,
     ]
     try:
         for sc in scenarios:

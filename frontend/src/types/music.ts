@@ -15,6 +15,8 @@ export interface NowQueueRow {
   duration: number
   requester: string
   qid: string
+  /** Autoplay rows only: the title of the mix seed that spawned this track. */
+  seeded_from?: string
 }
 
 /**
@@ -33,6 +35,8 @@ export interface NowState {
   volume: number
   autoplay: boolean
   auto_status: string
+  /** Buffer depth name ('chill' | 'normal' | 'marathon') — the autoplay knob. */
+  auto_depth?: string
   connected: boolean
   voice_channel: string | null
   listeners: Listener[]
@@ -62,6 +66,7 @@ export type ControlAction =
   | 'volume_delta'
   | 'autoplay'
   | 'autoplay_set'
+  | 'notthis'
   | 'remove'
   | 'jump'
   | 'join'
@@ -73,6 +78,8 @@ export interface ControlParams {
   qid?: string
   index?: number
   mode?: string
+  /** autoplay_set: buffer depth 'chill' | 'normal' | 'marathon' */
+  depth?: string
   /** volume_set: 0–200 */
   level?: number
   /** volume_delta: signed */

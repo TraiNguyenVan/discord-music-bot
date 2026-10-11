@@ -134,7 +134,7 @@ def build_app(cog) -> web.Application:
             return web.json_response({"ok": False, "error": "Link expired. Run /music mode:web again."}, status=403)
         allowed = {"toggle", "pause", "resume", "skip", "stop", "leave", "clear",
                    "shuffle", "loop", "loop_set", "volume_set", "volume_delta",
-                   "autoplay", "autoplay_set", "remove", "jump", "join",
+                   "autoplay", "autoplay_set", "notthis", "remove", "jump", "join",
                    "playlist_more", "mix_more"}
         if action not in allowed:
             return web.json_response({"ok": False, "error": "Unknown action."}, status=400)
@@ -143,7 +143,7 @@ def build_app(cog) -> web.Application:
         status = 200 if ok else 400
         out: dict = {"ok": ok, "message": msg}
         if ok and action in ("loop", "loop_set", "volume_set", "volume_delta",
-                             "autoplay", "autoplay_set", "jump"):
+                             "autoplay", "autoplay_set", "notthis", "jump"):
             # piggyback fresh state so buttons relabel without an extra poll
             try:
                 out["now"] = cog.web_now(sess["guild_id"])

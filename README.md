@@ -10,9 +10,9 @@ A resilient Discord music bot — slash commands + persistent panel, YouTube via
 
 ## Features
 
-- **Slash + panel:** `/music` opens a persistent control panel (Add / Pause / Skip / Stop / Shuffle / Loop / Vol / Queue / Autoplay / Refresh). Also `/play /search /playlist /queue /nowplaying /skip /pause /resume /stop /remove /clear /shuffle /loop /volume /autoplay /join /leave`.
+- **Slash + panel:** `/music` opens a persistent control panel (Add / Pause / Skip / Stop / Shuffle / Loop / Vol / Queue / Autoplay / Not-this / Refresh). Also `/play /search /playlist /queue /nowplaying /skip /pause /resume /stop /remove /clear /shuffle /loop /volume /autoplay /join /leave`.
 - **Autoplay ("Up next"):** a small, fresh buffer instead of one giant stale tail — the bot keeps ~8 mix tracks queued (deduped, capped, never re-suggesting played/skipped/removed tracks) and re-seeds every fill from the freshest taste signal: your latest pick first, then the playing track. Failed fetches retry on a 30→60→120s ladder, a drained bot resumes by itself, and the panel shows live status (`finding…` / `retrying…` / `ran dry`) so autoplay is never silently dead. ON by default; toggle with `/autoplay` or the panel's `🔮 Autoplay` button.
-- **Recommendation engine (Phase 3):** autoplay learns from the room's listening history via a small FastAPI sidecar (`recommender/`, `docs/RECOMMENDER.md`). Full plays and user picks are positive signals; skips — and removing an autoplay track — are negative. Uploaders with a bad skip ratio get demoted, burned ones never come back; junk (lives, 2h compilations) ranks behind sane songs unless the room plays long content; every 5th fill explores a past pick instead of the freshest seed. History persists in sqlite across restarts (with retention + per-guild wipe), and if the service is down the bot falls back to exactly the old behavior. Off unless `RECOMMENDER_URL` is set — compose wires it automatically.
+- **Recommendation engine (Phase 3):** autoplay learns from the room's listening history via a small FastAPI sidecar (`recommender/`, `docs/RECOMMENDER.md`). Full plays and user picks are positive signals; skips — and removing an autoplay track — are negative. Uploaders with a bad skip ratio get demoted, burned ones never come back; junk (lives, 2h compilations) ranks behind sane songs unless the room plays long content; every 5th fill explores a past pick instead of the freshest seed. History persists in sqlite across restarts (with retention + per-guild wipe), and if the service is down the bot falls back to exactly the old behavior. Off unless `RECOMMENDER_URL` is set — compose wires it automatically. The learning is visible and actionable: **🚫 Not this** (panel row 2 + web player) skips the current track and bans its channel from autoplay suggestions for the session, `/queue` and the web rows show which mix each suggestion came from, and the buffer-depth knob (`/autoplay depth: chill|normal|marathon` or the web queue's segments) tunes how much stays queued.
 - **User steering (structural):** the queue is two segments — your picks and the autoplay buffer — and yours always plays first: singles, playlists, picker adds, everything. Shuffle keeps the segments apart, `loop=queue` cycles your picks without stranding them behind autoplay, `loop=track` suspends autoplay entirely, and skipped / removed / cleared tracks are never re-suggested.
 - **Browser picker (panel 🌐 Picker button):** the panel hands you a link to a page containing in-page YouTube search + a real embedded player with synced pause/timestamp. Zero-config public link via Cloudflare quick tunnel — links live while in use, the tunnel idles out after `TUNNEL_SHUTDOWN_DELAY` and restarts on demand at the next tap; search load stays off the bot's IP.
 - **Fast search:** text → ranked top-5 picker (prefers official/short over mixes/lives) with lazy deep resolve; links/playlists resolve directly.
@@ -81,7 +81,7 @@ python bot.py
 | `/skip` | Skip one (debounced) |
 | `/pause` `/resume` `/stop` | Transport |
 | `/shuffle` `/loop` `/volume` `/remove` `/clear` | Queue mgmt |
-| `/autoplay [on|off]` | Toggle YouTube Up Next autoplay |
+| `/autoplay [on|off] [depth]` | Toggle Up Next autoplay; depth: chill (4) · normal (8) · marathon (16) |
 | `/join` `/leave` `/help` `/about` | Voice + help |
 
 Panel is the intended UX — users rarely need to type slash commands.
@@ -191,7 +191,7 @@ python3 -m venv /tmp/simvenv
 /tmp/simvenv/bin/pip install "discord.py>=2.4.0" yt-dlp PyNaCl "fastapi[standard]" pytest httpx
 
 # backend regression harness — real cogs/music.py with fakes, plus the real
-# recommender service over HTTP (S19-S23); 38 checks must stay green
+# recommender service over HTTP (S19-S26); 50 checks must stay green
 /tmp/simvenv/bin/python tests/queue_sim.py
 
 # recommender API suite — real FastAPI app over a real sqlite file

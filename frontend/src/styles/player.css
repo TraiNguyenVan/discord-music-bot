@@ -279,6 +279,11 @@
   background: var(--green);
 }
 
+/* "Nothing like this" — an action, not a mode: danger red on hover says no. */
+.mode--reject:hover:not(:disabled) {
+  color: var(--danger);
+}
+
 /* ---- player bar ---- */
 .pbar {
   position: fixed;

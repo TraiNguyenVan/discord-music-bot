@@ -46,6 +46,60 @@
   margin-left: 8px;
 }
 
+/* Autoplay depth knob (Phase 3 UX) — three segments under "Up next", next to
+ * the count they control. Green marks the active depth (function = active). */
+.depthrow {
+  display: flex;
+  gap: 6px;
+}
+
+.depthseg {
+  flex: 1;
+  min-height: 34px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--elev);
+  color: var(--sub);
+  font: 700 0.74rem/1 var(--sans);
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.depthseg:hover:not(:disabled) {
+  background: var(--elev-2);
+  color: var(--text);
+}
+
+.depthseg:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.depthseg:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+
+.depthseg[aria-pressed='true'] {
+  background: var(--green);
+  color: var(--on-green);
+}
+
+.depthseg[aria-pressed='true']:hover:not(:disabled) {
+  background: var(--green-hover);
+  color: var(--on-green);
+}
+
+.depthseg-num {
+  font-weight: 600;
+  opacity: 0.75;
+}
+
 .qlist {
   display: flex;
   flex-direction: column;
