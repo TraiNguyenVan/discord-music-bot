@@ -69,14 +69,17 @@
    (active segment green, `aria-pressed`), `_autoplay_fill` slices to
    `st.auto_target`. → S26
 
-## Non-goals / later ideas
+## Non-goals
 
-- Multi-seed blending (interleave two mixes per fill) — costs an extra
-  fetch per fill; revisit only if exploration doesn't diversify enough.
-- `/autoplay` per-user profiles — the queue is a shared room, keep it room-wide.
-- Making the 🚫 button teach the engine more strongly than a normal skip
-  (e.g. a weighted skip event) — revisit if P4's 1:1 skip weighting feels
-  too slow to respond.
+- **Per-user taste profiles** — decided against, not deferred: the queue is a
+  shared room, so taste stays room-wide. Per-user profiles would also mean
+  storing Discord user ids in the recommender's event log, which the
+  privacy design (docs/RECOMMENDER.md) deliberately avoids.
+- Two "revisit later" ideas were closed by the shipped design and dropped:
+  multi-seed blending (P5 exploration + dry-rotation already diversify
+  seeding, at half the fetch cost) and weighted not-this events (one press
+  already lands one skip per swept track, which crosses the hard-drop
+  threshold in a single press).
 
 ## How to test
 
