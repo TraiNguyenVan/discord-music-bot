@@ -4,6 +4,12 @@ services:
     env_file:
       - .env
     restart: unless-stopped
+    # Phase 3: the bot feeds listening history to the recommender sidecar
+    # and asks it to rank autoplay candidates (graceful fallback if down).
+    environment:
+      RECOMMENDER_URL: http://recommender:8770
+    depends_on:
+      - recommender
     # host dnsmasq cache on the bridge gateway first, upstream fallback
     dns:
       - 172.19.0.1
@@ -12,3 +18,16 @@ services:
     # picker web UI (/music mode:web) — map WEB_PORT so browsers can reach /pick
     ports:
       - "${WEB_PORT:-8765}:${WEB_PORT:-8765}"
+
+  recommender:
+    build: .
+    command: fastapi run recommender/main.py --host 0.0.0.0 --port 8770
+    restart: unless-stopped
+    environment:
+      RECOMMENDER_DB: /data/recommender.db
+      RECOMMENDER_RETENTION_DAYS: "90"
+    volumes:
+      - recommender-data:/data
+
+volumes:
+  recommender-data:

@@ -14,6 +14,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from .youtube import FFMPEG_BEFORE, FFMPEG_OPTIONS, get_ydl_opts
+from recommender.client import RecommenderClient
 
 # Autoplay ("Up next") engine — a small, fresh autoplay buffer instead of one
 # giant stale tail. Every fill is seeded from the latest taste signal (the
@@ -44,6 +45,7 @@ class Track:
     needs_resolve: bool = False  # flat listing: stream_url is placeholder until lazy deep resolve
     resolved_at: float = 0.0  # epoch of last successful deep stream resolve
     from_mix: bool = False  # True if queued by autoplay; False if added by a user
+    live_status: str = ""  # flat-listing liveness flag — the recommender demotes lives (P6)
     qid: str = field(default_factory=lambda: secrets.token_hex(6))
     # stable row id for the web picker: remove/jump target the qid, never the
     # list index — in a shared queue the index can change between render and tap.
@@ -168,6 +170,8 @@ class GuildState:
     user_seed_title: str = ""        # …(kept for logs/panel)…
     user_seed_at: float = 0.0        # …while fresh (USER_SEED_WINDOW)
     mix_session_id: int = 0  # incremented on _reset_state to invalidate in-flight fetches
+    guild_id: int = 0  # stamped by Music.state() — event hooks need it without extra plumbing
+    fill_count: int = 0  # successful autoplay fills — ticks the explore/exploit clock (P5)
 
     @property
     def qtotal(self) -> int:
@@ -830,6 +834,11 @@ class Music(commands.Cog):
         self.tunnel_shutdown_delay = float(os.getenv("TUNNEL_SHUTDOWN_DELAY", "300"))
         self.tunnel_shutdown_task: asyncio.Task | None = None
         self.tunnel_monitor_task: asyncio.Task | None = None
+        # Phase 3 recommender: client for the (optional) FastAPI service
+        # (recommender/). Empty RECOMMENDER_URL → disabled: every method
+        # no-ops and autoplay behaves exactly as before.
+        self.rec = RecommenderClient(getattr(bot, "loop", None),
+                                     os.getenv("RECOMMENDER_URL", ""))
 
     async def cog_load(self):
         try:
@@ -845,6 +854,7 @@ class Music(commands.Cog):
         if self.tunnel_shutdown_task and not self.tunnel_shutdown_task.done():
             self.tunnel_shutdown_task.cancel()
         self.bot.loop.create_task(self._stop_tunnel_on_unload())
+        self.bot.loop.create_task(self.rec.aclose())
 
     async def _stop_tunnel_on_unload(self):
         try:
@@ -1449,7 +1459,10 @@ class Music(commands.Cog):
     # ---------- helpers ----------
 
     def state(self, guild_id: int) -> GuildState:
-        return self.states.setdefault(guild_id, GuildState())
+        st = self.states.setdefault(guild_id, GuildState())
+        if not st.guild_id:
+            st.guild_id = guild_id
+        return st
 
     def _reset_state(self, st: GuildState):
         """Full wipe for explicit leave/stop: queue, current, pause flag, idle timer."""
@@ -1569,6 +1582,7 @@ class Music(commands.Cog):
                 requester=getattr(requester, "display_name", str(requester)),
                 requester_id=requester.id,
                 needs_resolve=True,
+                live_status=str(data.get("live_status") or ""),
             )
         url = data.get("url")
         if not page:
@@ -1587,6 +1601,7 @@ class Music(commands.Cog):
             uploader=str(data.get("channel") or data.get("uploader") or "?"),
             requester=getattr(requester, "display_name", str(requester)),
             requester_id=requester.id,
+            live_status=str(data.get("live_status") or ""),
         )
 
     async def _refresh_stream(self, track: Track) -> str:
@@ -1665,12 +1680,17 @@ class Music(commands.Cog):
         self._note_user_seed(st, tracks[0])  # the playlist's opener represents the batch
 
     def _note_user_seed(self, st: GuildState, track: Track):
-        """The latest user pick steers autoplay seeding while fresh."""
+        """The latest user pick steers autoplay seeding while fresh — and
+        feeds the recommender's pick history (the P5 exploration pool)."""
         vid = _video_id(track.webpage_url)
         if vid:
             st.user_seed_id = vid
             st.user_seed_title = track.title
             st.user_seed_at = time.time()
+            if st.guild_id:
+                self.rec.record_bg(st.guild_id, "pick", video_id=vid,
+                                   title=track.title, uploader=track.uploader,
+                                   duration=track.duration)
 
     def _do_shuffle(self, st: GuildState) -> int:
         """Shuffle each segment separately — user intent still pops first."""
@@ -1680,12 +1700,21 @@ class Music(commands.Cog):
 
     def _remove_at(self, st: GuildState, index: int) -> Track | None:
         """1-based index over the combined view (user segment first, then
-        the autoplay buffer) — matches what /queue and the panel show."""
+        the autoplay buffer) — matches what /queue and the panel show.
+        Removing an autoplay track is also a taste skip (plan §P4): the
+        room rejected a suggestion."""
         if index < 1 or index > st.qtotal:
             return None
         if index <= len(st.user_queue):
             return st.user_queue.pop(index - 1)
-        return st.auto_queue.pop(index - len(st.user_queue) - 1)
+        t = st.auto_queue.pop(index - len(st.user_queue) - 1)
+        if t.from_mix and st.guild_id:
+            vid = _video_id(t.webpage_url)
+            if vid:
+                self.rec.record_bg(st.guild_id, "skip", video_id=vid,
+                                   title=t.title, uploader=t.uploader,
+                                   duration=t.duration)
+        return t
 
     def _clear_queues(self, st: GuildState):
         """Clear both segments. Cleared tracks stay 'never re-suggest'
@@ -1839,6 +1868,32 @@ class Music(commands.Cog):
                 seen.add(vid)
         return survivors
 
+    async def _rec_rank(self, guild_id: int, survivors: list[Track]) -> list[Track] | None:
+        """Ask the recommender to order/filter autoplay survivors (P4 skip
+        reputation + P6 junk ranking). Returns the reordered tracks —
+        possibly fewer — or None when the service is down, in which case
+        the caller keeps its own order."""
+        if not survivors or not self.rec.enabled:
+            return None
+        by_id: dict[str, Track] = {}
+        cands: list[dict] = []
+        for t in survivors:
+            vid = _video_id(t.webpage_url)
+            if not vid or vid in by_id:
+                continue
+            by_id[vid] = t
+            cands.append({"video_id": vid, "title": t.title, "uploader": t.uploader,
+                          "duration": t.duration, "live_status": t.live_status})
+        out = await self.rec.rank(guild_id, cands)
+        if out is None:
+            return None
+        dropped = int(out.get("dropped") or 0)
+        demoted = int(out.get("demoted") or 0)
+        if dropped or demoted:
+            _event(guild_id, f"autoplay-rank demoted={demoted} dropped={dropped}")
+        return [by_id[c["video_id"]] for c in out.get("ranked", [])
+                if c.get("video_id") in by_id]
+
     def _extend_auto_tracks(self, st: GuildState, tracks: list[Track]) -> int:
         """Append autoplay tracks and enforce the AUTO_MAX cap: drop the
         oldest buffered entries first — they are the cheapest to regenerate."""
@@ -1866,6 +1921,21 @@ class Music(commands.Cog):
         if st.current is None and not st.user_queue and not st.auto_queue:
             await self._update_panel(guild_id)
 
+        # P5 explore/exploit: the recommender decides whether this fill
+        # should escape the freshest-seed rut and seed from a past pick.
+        # Failure → None → the default seed stands; a fill never breaks.
+        try:
+            picked = await self.rec.pick_seed(guild_id, seed_id, seed_title,
+                                               st.fill_count, sorted(st.dry_seeds))
+        except Exception:  # noqa: BLE001 — the recommender is advisory
+            picked = None
+        if picked is not None:
+            exp_vid, exp_title, explored = picked
+            if explored:
+                _event(guild_id, f"autoplay-explore seed={exp_vid} "
+                                 f"title={exp_title[:40]!r} fills={st.fill_count}")
+            seed_id, seed_title = exp_vid, exp_title or seed_title
+
         try:
             _event(guild_id, f"autoplay-fetch seed={seed_id} title={seed_title[:40]!r}")
             entries = await self._get_mix_entries(seed_id)
@@ -1891,6 +1961,16 @@ class Music(commands.Cog):
             st.auto_status = "ok"
             return
         survivors = self._filter_auto_candidates(st, entries, seed_id)
+        # P4+P6: let the recommender reorder the survivors (uploader
+        # reputation, junk heuristics) and drop burned candidates. Failure
+        # → None → survivors keep the bot's dedupe-only order (today's
+        # behavior); an empty answer is honored and rotates the seed.
+        try:
+            ranked = await self._rec_rank(guild_id, survivors)
+        except Exception:  # noqa: BLE001 — the recommender is advisory
+            ranked = None
+        if ranked is not None:
+            survivors = ranked
         if not survivors:
             st.dry_seeds.add(seed_id)
             st.auto_status = "dry"
@@ -1907,6 +1987,7 @@ class Music(commands.Cog):
         was_idle = (st.current is None and not st.user_queue and not st.auto_queue
                     and (vc is None or (not vc.is_playing() and not vc.is_paused())))
         st.auto_queue.extend(survivors[:needed])
+        st.fill_count += 1  # every successful fill ticks the exploration clock (P5)
         _event(guild_id, f"autoplay-queued n={min(len(survivors), needed)} auto_len={len(st.auto_queue)} seed={seed_id}")
         await self._update_panel(guild_id)
         if was_idle:
@@ -2044,8 +2125,10 @@ class Music(commands.Cog):
             if st._skip_stop:
                 st._skip_stop = False
                 failed = False
+                was_skip = True  # _do_skip already recorded this one as a skip
             else:
                 failed = err is not None or (nxt.duration > 60 and elapsed < 20)
+                was_skip = False
             if failed:
                 st.fast_fails += 1
                 print(f"[music] stream FAILED guild={guild.id} title={nxt.title!r} "
@@ -2057,6 +2140,13 @@ class Music(commands.Cog):
             else:
                 st.fast_fails = 0
                 _event(guild.id, f"finished title={nxt.title!r}")
+                if not was_skip:
+                    # P4: a full listen is the room's positive signal
+                    vid = _video_id(nxt.webpage_url)
+                    if vid:
+                        self.rec.record_bg(guild.id, "play", video_id=vid,
+                                           title=nxt.title, uploader=nxt.uploader,
+                                           duration=nxt.duration)
             fut = asyncio.run_coroutine_threadsafe(self._play_next(guild), self.bot.loop)
             try:
                 fut.result()
@@ -2207,6 +2297,8 @@ class Music(commands.Cog):
                     _event(guild.id, f"skip debounced by={member}")
                     return "Already skipping — one at a time."
                 st.last_skip_at = time.time()
+                if st.current is not None:
+                    self._rec_skip(guild, st.current)  # P4: skip = negative signal
                 st._force_next_skip = True  # explicit skip advances even on loop=track
                 st.fast_fails = 0  # a deliberate skip is not a stream failure
                 st._skip_stop = True  # the stop below ends this track in ~0s: not a failure
@@ -2244,11 +2336,22 @@ class Music(commands.Cog):
                 if vc is None:
                     return "⚠️ Could not join voice — try again."
             st.last_skip_at = time.time()
+            if st.current is not None:
+                self._rec_skip(guild, st.current)  # P4: abandoned = rejected
             st._force_next_skip = True
             st.fast_fails = 0
             await self._play_next_inner(guild, st)
             _event(guild.id, f"skip idle-next by={member} loop={st.loop_mode}")
             return "⏭ Skipped — playing next."
+
+    def _rec_skip(self, guild: discord.Guild, track: Track):
+        """A skip is the room voting with its feet (plan §P4) — tell the
+        recommender. Fire-and-forget; never blocks the skip."""
+        vid = _video_id(track.webpage_url)
+        if vid:
+            self.rec.record_bg(guild.id, "skip", video_id=vid,
+                               title=track.title, uploader=track.uploader,
+                               duration=track.duration)
 
     def _set_paused(self, st: GuildState, vc, paused: bool):
         """Flip pause state, freezing/shifting started_at so elapsed timestamps

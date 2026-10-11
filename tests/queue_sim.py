@@ -5,11 +5,17 @@ Runs the REAL cogs/music.py logic with fake Discord voice clients and a
 fake yt-dlp, so every user-facing queue scenario is reproducible in
 seconds. The scenarios map 1:1 to the bugs found by the v1 simulation run.
 
-Run (only the bot's own deps are needed):
+Run (the sim drives the REAL cogs/music.py and the REAL recommender
+service over HTTP, so the engine + web deps are needed too):
 
     python3 -m venv /tmp/simvenv
-    /tmp/simvenv/bin/pip install "discord.py>=2.4.0" yt-dlp PyNaCl
+    /tmp/simvenv/bin/pip install "discord.py>=2.4.0" yt-dlp PyNaCl "fastapi[standard]"
     /tmp/simvenv/bin/python tests/queue_sim.py
+
+The service's own API suite (Seam A) needs pytest + httpx as well:
+
+    /tmp/simvenv/bin/pip install pytest httpx
+    /tmp/simvenv/bin/python -m pytest tests/recommender_test.py -q
 
 Exit code 0 = all scenarios green. Add a scenario for every queue/autoplay
 change (see docs/PHASE3_PLAN.md for the planned ones).
@@ -17,6 +23,7 @@ change (see docs/PHASE3_PLAN.md for the planned ones).
 import asyncio
 import re
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -26,6 +33,7 @@ from pathlib import Path
 REPO = str(Path(__file__).resolve().parents[1])
 sys.path.insert(0, REPO)
 
+import aiohttp  # noqa: E402
 import discord  # noqa: E402
 import cogs.music as M  # noqa: E402
 from cogs.music import (  # noqa: E402
@@ -202,13 +210,16 @@ class SimDB:
             "webpage_url": f"https://www.youtube.com/watch?v={vid}",
         }
 
-    def add_mix(self, seed, n=24, include_seed=True, vids=None):
+    def add_mix(self, seed, n=24, include_seed=True, vids=None, entry_specs=None):
         entries = []
         if include_seed:
             entries.append(self._flat(seed, f"Mix 0 [{seed}] (the seed itself)"))
         source = vids if vids is not None else [f"{seed}m{i:02d}xx" for i in range(n)]
         for i, vid in enumerate(source):
-            entries.append(self._flat(vid, f"Mix {i + 1} [{seed}]"))
+            e = self._flat(vid, f"Mix {i + 1} [{seed}]")
+            if entry_specs and i < len(entry_specs):
+                e.update(entry_specs[i])
+            entries.append(e)
         self.mixes[seed] = entries
 
     def add_playlist(self, plid, n=10):
@@ -217,10 +228,10 @@ class SimDB:
         ]
 
     @staticmethod
-    def _flat(vid, title, duration=200):
+    def _flat(vid, title, duration=200, uploader="MixChan"):
         return {
             "id": vid, "title": title, "duration": duration,
-            "channel": "MixChan", "uploader": "MixChan",
+            "channel": uploader, "uploader": uploader,
             "webpage_url": f"https://www.youtube.com/watch?v={vid}",
         }
 
@@ -472,6 +483,63 @@ class Harness:
         st = self.cog.state(guild.id)
         self.cog._reset_state(st)
         self.cog.states.pop(guild.id, None)
+
+    def attach_rec(self, url: str):
+        """Point the cog at a recommender service (Seam B scenarios).
+        The 18 pre-recommender scenarios run with the default disabled
+        client — their behavior is the fallback contract."""
+        from recommender.client import RecommenderClient
+        old = getattr(self.cog, "rec", None)
+        if old is not None:
+            self.bot.loop.create_task(old.aclose())
+        self.cog.rec = RecommenderClient(self.bot.loop, url)
+        return self.cog.rec
+
+
+# --------------------------------------------------------------------------
+# recommender sidecar — the REAL FastAPI service over real HTTP (Seam B:
+# bot → client → HTTP → app → engine → sqlite; no fakes anywhere)
+# --------------------------------------------------------------------------
+
+class RecService:
+    def __init__(self, db_path):
+        import uvicorn
+
+        from recommender.app import create_app
+        self.db_path = db_path
+        self.server = uvicorn.Server(uvicorn.Config(
+            create_app(db_path), host="127.0.0.1", port=0, log_level="warning"))
+        self.url = ""
+        self._task = None
+
+    async def start(self) -> str:
+        self._task = asyncio.get_running_loop().create_task(self.server.serve())
+        t0 = time.time()
+        while not self.server.started and time.time() - t0 < 10:
+            await asyncio.sleep(0.02)
+        assert self.server.started, "recommender service did not start"
+        sock = self.server.servers[0].sockets[0]
+        self.url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        return self.url
+
+    async def stop(self):
+        self.server.should_exit = True
+        if self._task:
+            await self._task
+
+
+async def rec_stats(url: str, guild_id: int) -> dict:
+    """GET /v1/guilds/{id} — the service's own public observability seam."""
+    async with aiohttp.ClientSession() as sess:
+        async with sess.get(f"{url}/v1/guilds/{guild_id}",
+                            timeout=aiohttp.ClientTimeout(total=5)) as r:
+            assert r.status == 200, await r.text()
+            return await r.json()
+
+
+def seed_of(call) -> str:
+    """The video id of an RD-mix fetch call ('...list=RD<vid>')."""
+    return re.search(r"list=RD([A-Za-z0-9_-]+)", call[0]).group(1)
 
 
 # --------------------------------------------------------------------------
@@ -969,12 +1037,194 @@ async def s18_user_flood(h):
 
 
 # --------------------------------------------------------------------------
+# Phase 3 recommender scenarios (Seam B — real bot → real client → real
+# HTTP → real service; no fakes). docs/PHASE3_PLAN.md §"How to test".
+# --------------------------------------------------------------------------
+
+async def s19_rec_telemetry(h):
+    header("S19 — listening history flows to the recommender: pick/play/skip/remove")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A = "AAAAAAAAA01"
+    h.db.add_video(A, "Song A")
+    h.db.add_mix(A, n=24)
+    h.attach_rec(h.rec_url)
+
+    await h.play_single(guild, member, A, "Song A")   # pick event on add…
+    await h.advance(guild)                            # …play event on natural finish
+    await h.cog._do_skip(guild, member)               # skip event (autoplay track)
+    h.do_remove(guild, len(st.user_queue) + 1)        # removing autoplay = skip (P4)
+    await h.cog.rec.wait_pending()
+
+    stats = await rec_stats(h.rec_url, guild.id)
+    ups = {u["uploader"]: u for u in stats["uploaders"]}
+    report("S19a: pick + play events land (Song A picked, then fully listened)",
+           stats["picks"] and stats["picks"][0]["video_id"] == A
+           and ups["Uploader"]["plays"] == 1,
+           f"picks={stats['picks']} Uploader={ups.get('Uploader')}")
+    report("S19b: skip and autoplay-removal land as skip events on the mix uploader",
+           ups["MixChan"]["skips"] == 2 and ups["MixChan"]["plays"] == 0,
+           f"MixChan={ups.get('MixChan')}")
+    report("S19c: one event per interaction — nothing double-fired",
+           stats["events"] == 4, f"events={stats['events']}")
+    h.cleanup(guild)
+
+
+async def s20_rec_skip_reputation(h):
+    header("S20 — P4: a skip streak burns the uploader out of the next fill")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A = "AAAAAAAAA01"
+    spam = [f"spam{i}SPAMxxx0" for i in range(4)]
+    okc = [f"okch{i}OKCHxxx0" for i in range(4)]
+    spec = {"uploader": "Spam Records", "channel": "Spam Records"}
+    ok_spec = {"uploader": "OK Chan", "channel": "OK Chan"}
+    h.db.add_video(A, "Song A")
+    # mix: 4 Spam Records tracks then 4 OK Chan tracks
+    h.db.add_mix(A, vids=spam + okc, entry_specs=[spec] * 4 + [ok_spec] * 4)
+    # the dry-rotate target once A's own mix is exhausted
+    h.db.add_mix(okc[1], vids=["spam9SPAMxxx0", "okc9OKCHxxx0"],
+                 entry_specs=[spec, ok_spec])
+    h.attach_rec(h.rec_url)
+
+    await h.play_single(guild, member, A, "Song A")
+    await h.advance(guild)          # Song A finishes; spam[0] now playing
+    for _ in range(5):              # skip spam[0..3] + okc[0]: buffer -> 2 -> refill
+        st.last_skip_at = 0         # distinct taps seconds apart, not a double-tap
+        msg = await h.cog._do_skip(guild, member)
+        assert "Skipped" in msg, f"skip was debounced: {msg}"
+        await h.quiesce(guild)      # refill: A's mix is dry -> rotate to okc[1]'s mix
+    uploaders = [t.uploader for t in st.auto_queue]
+    report("S20a: burned uploader hard-dropped from the refill survivors",
+           all(u != "Spam Records" for u in uploaders) and len(st.auto_queue) >= 1,
+           f"auto_uploaders={uploaders}")
+    await h.cog.rec.wait_pending()
+    stats = await rec_stats(h.rec_url, guild.id)
+    ups = {u["uploader"]: u for u in stats["uploaders"]}
+    report("S20b: exactly the four spam skips reached the recommender",
+           ups["Spam Records"]["skips"] == 4 and ups["Spam Records"]["plays"] == 0,
+           f"spam={ups.get('Spam Records')}")
+    h.cleanup(guild)
+
+
+async def s21_rec_explore_exploit(h):
+    header("S21 — P5: every 5th fill explores a past pick, the rest exploit")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A, B, C = "AAAAAAAAA01", "BBBBBBBBB02", "CCCCCCCCC03"
+    for v in (A, B, C):
+        h.db.add_video(v, "Song X")
+        h.db.add_mix(v, n=24)
+    h.attach_rec(h.rec_url)
+
+    await h.play_single(guild, member, A, "Song A")   # fill #1, seeded from A
+    await h.play_single(guild, member, B, "Song B")
+    await h.play_single(guild, member, C, "Song C")
+    await h.cog.rec.wait_pending()                    # picks A,B,C must land first
+    while st.user_queue:
+        await h.advance(guild)
+
+    # explore: poke the fill counter to EXPLORE_EVERY-1, clear the mix cache
+    # so the decisive fetch is observable, drain to the next refill
+    st.fill_count = 4
+    h.cog._mix_cache.clear()
+    calls0 = len(h.db.calls)
+    explored = None
+    for _ in range(12):
+        await h.advance(guild)
+        rd = [c for c in h.db.calls[calls0:] if "list=RD" in c[0]]
+        if rd:
+            explored = seed_of(rd[0])
+            break
+    report("S21a: the 5th fill seeds from a PAST PICK, not the default (Song C)",
+           explored in (A, B), f"explored_seed={explored}")
+
+    # exploit: clock reset -> the default (freshest user pick) again
+    st.fill_count = 0
+    h.cog._mix_cache.clear()
+    calls0 = len(h.db.calls)
+    exploited = None
+    for _ in range(12):
+        await h.advance(guild)
+        rd = [c for c in h.db.calls[calls0:] if "list=RD" in c[0]]
+        if rd:
+            exploited = seed_of(rd[0])
+            break
+    report("S21b: with the clock reset the fill exploits the default seed",
+           exploited == C, f"exploited_seed={exploited}")
+    h.cleanup(guild)
+
+
+async def s22_rec_survivor_ranking(h):
+    header("S22 — P6: junk-heavy mixes rank sane tracks to the front")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A = "AAAAAAAAA01"
+    longv, livev = "longCOMPILAT", "liveLIVESTRE"
+    plainv, topicv = "plaiSONG0001", "topiSONG0001"
+    plains = [f"pln{i}SONG0000x" for i in range(4)]
+    h.db.add_video(A, "Song A")
+    h.db.add_mix(A, vids=[longv, livev, plainv, topicv, *plains], entry_specs=[
+        {"duration": 7200},                                    # 2h compilation
+        {"live_status": "is_live"},                            # live stream
+        {},                                                   # plain 3-min song
+        {"uploader": "Song Topic", "channel": "Song Topic"},   # Topic channel
+        {}, {}, {}, {},
+    ])
+    h.attach_rec(h.rec_url)
+
+    await h.play_single(guild, member, A, "Song A")
+    await h.quiesce(guild)
+    vids = h.auto_vids(guild)
+    report("S22a: Topic-channel + sane songs lead; compilation + live go to the back",
+           vids[0] == topicv and vids[1] == plainv and vids[-2:] == [longv, livev],
+           f"order={vids}")
+    report("S22b: ranking reorders — it never loses eligible tracks",
+           len(st.auto_queue) == 8, f"auto={len(st.auto_queue)}")
+    h.cleanup(guild)
+
+
+async def s23_rec_down_fallback(h):
+    header("S23 — recommender unreachable: autoplay falls back to today's behavior")
+    guild, member = h.fresh()
+    st = h.cog.state(guild.id)
+    A = "AAAAAAAAA01"
+    longv, livev = "longCOMPILAT", "liveLIVESTRE"
+    plainv, topicv = "plaiSONG0001", "topiSONG0001"
+    plains = [f"pln{i}SONG0000x" for i in range(4)]
+    h.db.add_video(A, "Song A")
+    h.db.add_mix(A, vids=[longv, livev, plainv, topicv, *plains], entry_specs=[
+        {"duration": 7200},
+        {"live_status": "is_live"},
+        {},
+        {"uploader": "Song Topic", "channel": "Song Topic"},
+        {}, {}, {}, {},
+    ])
+    h.attach_rec("http://127.0.0.1:9")   # nothing listens: instant refusal + backoff
+
+    await h.play_single(guild, member, A, "Song A")
+    await h.quiesce(guild)
+    vids = h.auto_vids(guild)
+    report("S23a: buffer fills in YouTube's raw order (no ranking, no crash)",
+           vids == [longv, livev, plainv, topicv, *plains], f"order={vids}")
+    report("S23b: engine stays healthy — a dead recommender is not an autoplay outage",
+           st.auto_status == "ok" and len(st.auto_queue) == 8,
+           f"status={st.auto_status} auto={len(st.auto_queue)}")
+    h.cleanup(guild)
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
 async def main():
     h = Harness()
     h.bot.loop = asyncio.get_running_loop()
+    # Seam B: one real recommender service (temp sqlite) shared by the new
+    # scenarios — guild ids are fresh per scenario, so stats stay isolated.
+    rec = RecService(str(Path(tempfile.mkdtemp(prefix="recsim")) / "recs.db"))
+    h.rec_url = await rec.start()
+    print(f"[sim] recommender sidecar on {h.rec_url}")
 
     scenarios = [
         s1_adaptation,
@@ -995,15 +1245,24 @@ async def main():
         s16_remove_readd,
         s17_bootstrap,
         s18_user_flood,
+        s19_rec_telemetry,
+        s20_rec_skip_reputation,
+        s21_rec_explore_exploit,
+        s22_rec_survivor_ranking,
+        s23_rec_down_fallback,
     ]
-    for sc in scenarios:
-        try:
-            await sc(h)
-        except Exception as e:  # noqa: BLE001
-            import traceback
-            print(f"\n  !!! HARNESS ERROR in {sc.__name__}: {e}")
-            traceback.print_exc()
-            RESULTS.append((sc.__name__, False, f"harness error: {e}"))
+    try:
+        for sc in scenarios:
+            try:
+                await sc(h)
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                print(f"\n  !!! HARNESS ERROR in {sc.__name__}: {e}")
+                traceback.print_exc()
+                RESULTS.append((sc.__name__, False, f"harness error: {e}"))
+    finally:
+        await h.cog.rec.aclose()
+        await rec.stop()
 
     print("\n" + "#" * 78)
     print("SUMMARY (v1 finding → v2 status)")

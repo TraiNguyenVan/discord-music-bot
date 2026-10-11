@@ -12,6 +12,7 @@ A resilient Discord music bot — slash commands + persistent panel, YouTube via
 
 - **Slash + panel:** `/music` opens a persistent control panel (Add / Pause / Skip / Stop / Shuffle / Loop / Vol / Queue / Autoplay / Refresh). Also `/play /search /playlist /queue /nowplaying /skip /pause /resume /stop /remove /clear /shuffle /loop /volume /autoplay /join /leave`.
 - **Autoplay ("Up next"):** a small, fresh buffer instead of one giant stale tail — the bot keeps ~8 mix tracks queued (deduped, capped, never re-suggesting played/skipped/removed tracks) and re-seeds every fill from the freshest taste signal: your latest pick first, then the playing track. Failed fetches retry on a 30→60→120s ladder, a drained bot resumes by itself, and the panel shows live status (`finding…` / `retrying…` / `ran dry`) so autoplay is never silently dead. ON by default; toggle with `/autoplay` or the panel's `🔮 Autoplay` button.
+- **Recommendation engine (Phase 3):** autoplay learns from the room's listening history via a small FastAPI sidecar (`recommender/`, `docs/RECOMMENDER.md`). Full plays and user picks are positive signals; skips — and removing an autoplay track — are negative. Uploaders with a bad skip ratio get demoted, burned ones never come back; junk (lives, 2h compilations) ranks behind sane songs unless the room plays long content; every 5th fill explores a past pick instead of the freshest seed. History persists in sqlite across restarts (with retention + per-guild wipe), and if the service is down the bot falls back to exactly the old behavior. Off unless `RECOMMENDER_URL` is set — compose wires it automatically.
 - **User steering (structural):** the queue is two segments — your picks and the autoplay buffer — and yours always plays first: singles, playlists, picker adds, everything. Shuffle keeps the segments apart, `loop=queue` cycles your picks without stranding them behind autoplay, `loop=track` suspends autoplay entirely, and skipped / removed / cleared tracks are never re-suggested.
 - **Browser picker (panel 🌐 Picker button):** the panel hands you a link to a page containing in-page YouTube search + a real embedded player with synced pause/timestamp. Zero-config public link via Cloudflare quick tunnel — links live while in use, the tunnel idles out after `TUNNEL_SHUTDOWN_DELAY` and restarts on demand at the next tap; search load stays off the bot's IP.
 - **Fast search:** text → ranked top-5 picker (prefers official/short over mixes/lives) with lazy deep resolve; links/playlists resolve directly.
@@ -162,6 +163,12 @@ node e2e.mjs                    # scripted interaction pass (search/preview/add/
 ├── cogs/
 │   ├── music.py        # queue, panel, search, voice heal, play/next, skip (+ web picker sessions)
 │   └── youtube.py      # yt-dlp opts + FFmpeg flags
+├── recommender/        # Phase 3 learning autoplay (FastAPI service + bot client)
+│   ├── app.py          # endpoints: /v1/events, /v1/rank, /v1/seed, /v1/guilds/{id}
+│   ├── engine.py       # pure taste state: P4 reputation, P5 explore/exploit, P6 ranking
+│   ├── store.py        # sqlite event log (source of truth, retention, wipes)
+│   ├── client.py       # the bot's graceful-degradation HTTP client
+│   └── main.py         # `fastapi run` entrypoint
 ├── web/
 │   ├── server.py       # picker sidecar (/pick → frontend/dist, /api/session, /api/pick, ...)
 │   ├── search.py       # Piped/Invidious discovery + suggestions
@@ -169,12 +176,32 @@ node e2e.mjs                    # scripted interaction pass (search/preview/add/
 ├── frontend/           # React + TS + Vite web picker UI
 │   └── src/            # components, hooks, lib, styles + Vitest suite
 ├── tests/
-│   ├── queue_sim.py    # backend regression harness (queue/autoplay scenarios)
+│   ├── queue_sim.py    # backend regression harness (queue/autoplay + recommender scenarios)
+│   ├── recommender_test.py  # recommender API suite (pytest, real app + sqlite)
 │   └── web_smoke.py    # web sidecar + built-frontend integration smoke
-├── compose.yaml        # music-bot service + dns
+├── compose.yaml        # music-bot + recommender + dns services
 ├── Dockerfile          # node stage (UI build) + python:3.13-slim + ffmpeg + cloudflared
 └── requirements.txt
 ```
+
+## Tests
+
+```sh
+python3 -m venv /tmp/simvenv
+/tmp/simvenv/bin/pip install "discord.py>=2.4.0" yt-dlp PyNaCl "fastapi[standard]" pytest httpx
+
+# backend regression harness — real cogs/music.py with fakes, plus the real
+# recommender service over HTTP (S19-S23); 38 checks must stay green
+/tmp/simvenv/bin/python tests/queue_sim.py
+
+# recommender API suite — real FastAPI app over a real sqlite file
+/tmp/simvenv/bin/python -m pytest tests/recommender_test.py -q
+
+# web sidecar smoke (needs a built frontend)
+/tmp/simvenv/bin/python tests/web_smoke.py
+```
+
+The frontend has its own Vitest suite — see "Web picker UI" above.
 
 ## Security
 

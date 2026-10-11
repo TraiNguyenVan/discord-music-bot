@@ -1,10 +1,23 @@
 # Phase 3 — Smarter autoplay: learning, ranking, UX
 
-> Status: **planned** (not started). Phases 1–2 are deployed — see "Current
-> architecture" below for the state this plan builds on.
+> Status: **P4 + P5 + P6 shipped** (as the standalone `recommender/`
+> FastAPI service — see docs/RECOMMENDER.md; bot wiring in `cogs/music.py`
+> + `recommender/client.py`, tests in `tests/recommender_test.py` and
+> `tests/queue_sim.py` S19–S23). The UX section (notthis button, seed
+> lineage, autoplay knob) is still **planned**. Non-goals updated:
+> persistence is no longer a non-goal — the service keeps a sqlite event
+> log with retention + per-guild wipe.
+>
+> What changed vs. this plan's original shape: the engine core lives in a
+> separate service instead of `GuildState` fields, so (a) P6's
+> "shared helper with `_rank_search`" became a query-less reimplementation
+> inside the service (`_rank_search` keeps its query-overlap advantage for
+> `/search`), (b) `fill_count` stays bot-side (session cadence) and is sent
+> with each `/v1/seed` call, and (c) the P4 stats live in the service and
+> survive restarts.
 >
 > Regression harness: `tests/queue_sim.py` (see "How to test" at the bottom).
-> Every Phase 3 item must land with a new scenario in that harness.
+> Every Phase 3 item landed with new scenarios in that harness.
 
 ## Current architecture (phases 1–2, shipped)
 
