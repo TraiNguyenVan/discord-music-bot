@@ -92,6 +92,14 @@ def _video_id(url: str) -> str | None:
     return None
 
 
+def _is_placeholder_title(title: str, video_id: str | None) -> bool:
+    """Picker pasted-link placeholders must never survive a deep resolve."""
+    t = (title or "").strip().lower()
+    return not t or t == "unknown title" or (
+        bool(video_id) and t == f"youtube video {video_id}".lower()
+    )
+
+
 def _is_radio_mix(url: str) -> bool:
     """Detect YouTube radio mixes (list=RD... or start_radio=1)."""
     try:
@@ -1680,9 +1688,22 @@ class Music(commands.Cog):
         try:
             infos = await self._extract(track.webpage_url)
             if infos and infos[0].get("url"):
-                track.stream_url = infos[0]["url"]
-                if infos[0].get("duration"):
-                    track.duration = int(infos[0]["duration"])
+                info = infos[0]
+                track.stream_url = info["url"]
+                if info.get("duration"):
+                    track.duration = int(info["duration"])
+                # A pasted-link pick carries a placeholder title until this
+                # deep resolve — adopt the real metadata now.
+                if _is_placeholder_title(track.title, _video_id(track.webpage_url)):
+                    if info.get("title"):
+                        track.title = str(info["title"])[:200]
+                    uploader = info.get("channel") or info.get("uploader")
+                    if uploader:
+                        track.uploader = str(uploader)[:200]
+                    thumbs = info.get("thumbnails") or []
+                    thumb = thumbs[-1].get("url") if thumbs else info.get("thumbnail")
+                    if thumb:
+                        track.thumbnail = thumb
                 track.resolved_at = time.time()
                 track.needs_resolve = False
                 return True

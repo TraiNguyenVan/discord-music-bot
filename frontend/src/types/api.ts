@@ -36,6 +36,12 @@ export interface SearchResponse {
   via: string
 }
 
+/** GET /api/video — resolved metadata for one pasted-link video id. */
+export interface VideoResponse {
+  ok: true
+  video: SearchResult
+}
+
 export interface SuggestResponse {
   ok: true
   suggestions: string[]

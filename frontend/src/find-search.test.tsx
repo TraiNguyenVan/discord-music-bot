@@ -262,6 +262,11 @@ describe('search + audition (Checkpoint 4)', () => {
       '/api/session': () => jsonResponse(200, SESSION),
       '/api/now': () => jsonResponse(200, { ok: true, now: NOW_IDLE }),
       '/api/config': () => jsonResponse(200, EMPTY_CONFIG),
+      '/api/video': () =>
+        jsonResponse(200, {
+          ok: true,
+          video: { videoId: 'ccccccccccc', title: 'Real Pasted Song', uploader: 'Real Channel', duration: 240, thumbnail: '' },
+        }),
       '/api/pick': () => jsonResponse(200, { ok: true, message: 'Added.' }),
     })
 
@@ -273,11 +278,47 @@ describe('search + audition (Checkpoint 4)', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Search' }))
 
-    // the audition picked it up; no search request went out
-    expect(await screen.findByText('YouTube video ccccccccccc')).toBeTruthy()
+    // the placeholder is replaced by the resolved title; no search request went out
+    expect(await screen.findByText('Real Pasted Song')).toBeTruthy()
+    expect(screen.queryByText('YouTube video ccccccccccc')).toBeNull()
     expect(calls.filter((c) => c.url.startsWith('/api/search'))).toHaveLength(0)
+    expect(calls.filter((c) => c.url.startsWith('/api/video'))).toHaveLength(1)
     expect(FakeYTPlayer.instances[0]?.calls).toContain('load:ccccccccccc')
     expect(FakeYTPlayer.instances[0]?.calls).toContain('mute')
+  })
+
+  it('adopts the embed title when /api/video cannot resolve a pasted link', async () => {
+    vi.useFakeTimers()
+    setTokenUrl('good-token')
+    stubYT()
+    mockBackend({
+      '/api/session': () => jsonResponse(200, SESSION),
+      '/api/now': () => jsonResponse(200, { ok: true, now: NOW_IDLE }),
+      '/api/config': () => jsonResponse(200, EMPTY_CONFIG),
+      '/api/video': () => jsonResponse(404, { ok: false, error: 'Could not resolve that video.' }),
+    })
+
+    render(<App />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText(/Nothing up next/)).toBeTruthy()
+
+    fireEvent.change(screen.getByLabelText('Paste a YouTube link or video ID'), {
+      target: { value: 'ccccccccccc' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText('YouTube video ccccccccccc')).toBeTruthy()
+
+    // The embed reports the real metadata; the 3s sync adopts it.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000)
+    })
+    expect(screen.getByText('Adopted Title')).toBeTruthy()
+    expect(screen.queryByText('YouTube video ccccccccccc')).toBeNull()
   })
 
   it('the audition player loads muted, unmutes on toggle, and queues the shown track', async () => {
@@ -287,6 +328,11 @@ describe('search + audition (Checkpoint 4)', () => {
       '/api/session': () => jsonResponse(200, SESSION),
       '/api/now': () => jsonResponse(200, { ok: true, now: NOW_IDLE }),
       '/api/config': () => jsonResponse(200, EMPTY_CONFIG),
+      '/api/video': () =>
+        jsonResponse(200, {
+          ok: true,
+          video: { videoId: 'ccccccccccc', title: 'Real Pasted Song', uploader: 'Real Channel', duration: 240, thumbnail: '' },
+        }),
       '/api/pick': () => jsonResponse(200, { ok: true, message: 'Added to the queue.' }),
     })
 
@@ -298,7 +344,7 @@ describe('search + audition (Checkpoint 4)', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
 
-    expect(await screen.findByText('YouTube video ccccccccccc')).toBeTruthy()
+    expect(await screen.findByText('Real Pasted Song')).toBeTruthy()
     const player = FakeYTPlayer.instances[0]
     expect(player?.calls).toContain('load:ccccccccccc')
     expect(player?.calls).toContain('mute') // previews always start muted
@@ -307,9 +353,9 @@ describe('search + audition (Checkpoint 4)', () => {
     expect(player?.calls).toContain('unmute')
     expect(screen.getByRole('button', { name: 'Mute preview' })).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add YouTube video ccccccccccc to the queue' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Add Real Pasted Song to the queue' }))
     expect(await screen.findByText('Added to the queue.')).toBeTruthy()
-    expect(pickCalls(calls)[0]?.body).toMatchObject({ videoId: 'ccccccccccc' })
+    expect(pickCalls(calls)[0]?.body).toMatchObject({ videoId: 'ccccccccccc', title: 'Real Pasted Song' })
   })
 
   it('quick-add resolves on the bot: track answers show the message, search answers render rows', async () => {

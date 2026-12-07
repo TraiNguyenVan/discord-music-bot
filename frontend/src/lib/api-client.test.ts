@@ -37,6 +37,21 @@ describe('ApiClient', () => {
     expect(res).toEqual({ ok: true, message: 'Paused.' })
   })
 
+  it('resolves a pasted video id through /api/video', async () => {
+    const fetchMock = vi.fn<FetchMock>(async (input) => {
+      expect(String(input)).toBe('/api/video?token=tok123&videoId=ccccccccccc')
+      return jsonResponse(200, {
+        ok: true,
+        video: { videoId: 'ccccccccccc', title: 'Real Song', uploader: 'Channel', duration: 240, thumbnail: '' },
+      })
+    })
+    const client = new ApiClient('tok123', fetchMock as unknown as typeof fetch)
+
+    const res = await client.video('ccccccccccc')
+
+    expect(res.video.title).toBe('Real Song')
+  })
+
   it('maps HTTP 403 to ExpiredSessionError with the server message', async () => {
     const fetchMock = vi.fn<FetchMock>(async () =>
       jsonResponse(403, { ok: false, error: 'Link expired. Run /music mode:web again.' }),

@@ -37,6 +37,13 @@ export function videoIdFromInput(raw: string | null | undefined): string | null 
   return m ? m[1] : null
 }
 
+/** True while a pasted link still has the picker's placeholder title (the
+ *  real metadata has not arrived yet). */
+export function isPlaceholderTitle(title: string | null | undefined, videoId: string): boolean {
+  const t = String(title ?? '').trim().toLowerCase()
+  return !t || t === 'unknown title' || t === `youtube video ${videoId}`.toLowerCase()
+}
+
 function fetchJson(url: string, ms: number): Promise<unknown> {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), ms)

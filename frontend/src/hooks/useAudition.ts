@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { ensureYTApi } from '../lib/yt'
 import type { YTPlayer, YTNamespace } from '../lib/yt'
+import { isPlaceholderTitle } from '../lib/search'
 import type { SearchResult } from '../types/api'
 
 export interface AuditionController {
@@ -14,6 +15,8 @@ export interface AuditionController {
   /** Mount point: the player iframe is created inside this node. */
   mountRef: RefObject<HTMLDivElement | null>
   preview: (meta: SearchResult) => void
+  /** Replace the preview metadata after a late title resolve (same video only). */
+  enrich: (meta: SearchResult) => void
   toggleMute: () => void
 }
 
@@ -65,7 +68,20 @@ export function useAudition(): AuditionController {
       const data = p.getVideoData?.()
       if (!data?.video_id) return
       const sel = selectedRef.current
-      if (sel && data.video_id === sel.videoId) return
+      if (sel && data.video_id === sel.videoId) {
+        // Same video: still adopt the real title if we only had the pasted
+        // link placeholder. The embed knows it before our metadata call does.
+        if (isPlaceholderTitle(sel.title, sel.videoId) && data.title) {
+          const next: SearchResult = {
+            ...sel,
+            title: data.title,
+            uploader: data.author || sel.uploader,
+          }
+          selectedRef.current = next
+          setSelected(next)
+        }
+        return
+      }
       let duration = 0
       try {
         duration = Math.round(p.getDuration?.() || 0)
@@ -177,6 +193,20 @@ export function useAudition(): AuditionController {
     applyMute()
   }, [applyMute])
 
+  const enrich = useCallback((meta: SearchResult) => {
+    const sel = selectedRef.current
+    if (!sel || sel.videoId !== meta.videoId) return
+    const next: SearchResult = {
+      ...sel,
+      title: meta.title || sel.title,
+      uploader: meta.uploader || sel.uploader,
+      duration: meta.duration || sel.duration,
+      thumbnail: meta.thumbnail || sel.thumbnail,
+    }
+    selectedRef.current = next
+    setSelected(next)
+  }, [])
+
   // Adopt embed-side video changes every 3s (legacy cadence).
   useEffect(() => {
     const id = window.setInterval(syncFromPlayer, 3000)
@@ -184,5 +214,5 @@ export function useAudition(): AuditionController {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  return { selected, muted, slotOn, mountRef, preview, toggleMute }
+  return { selected, muted, slotOn, mountRef, preview, enrich, toggleMute }
 }

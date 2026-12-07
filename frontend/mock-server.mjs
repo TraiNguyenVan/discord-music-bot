@@ -11,7 +11,14 @@ const TRACKS = [
   { videoId: 'JGwWNGJdvx8', title: 'Shape of You', uploader: 'Ed Sheeran', duration: 263, thumbnail: 'https://i.ytimg.com/vi/JGwWNGJdvx8/hqdefault.jpg' },
   { videoId: 'RgKAFK5djSk', title: 'See You Again', uploader: 'Wiz Khalifa', duration: 237, thumbnail: 'https://i.ytimg.com/vi/RgKAFK5djSk/hqdefault.jpg' },
   { videoId: 'OPf0YbXqDm0', title: 'Uptown Funk', uploader: 'Mark Ronson', duration: 270, thumbnail: 'https://i.ytimg.com/vi/OPf0YbXqDm0/hqdefault.jpg' },
+  // Stand-ins for GET /api/video (pasted-link metadata).
+  { videoId: 'qcnd4-vqaQ8', title: 'VÌ SAO TÔI LÀ GAY - ĐỖ TÚ TÀI', uploader: 'khanhdangctytnhh', duration: 576, thumbnail: 'https://i.ytimg.com/vi/qcnd4-vqaQ8/hqdefault.jpg' },
 ]
+
+const isPlaceholderTitle = (title, videoId) => {
+  const t = String(title || '').trim().toLowerCase()
+  return !t || t === 'unknown title' || t === `youtube video ${videoId}`.toLowerCase()
+}
 
 const state = {
   playing: true,
@@ -107,6 +114,15 @@ createServer(async (req, res) => {
   } else if (path === '/api/search') {
     const q = url.searchParams.get('q') || ''
     res.end(JSON.stringify({ ok: true, results: TRACKS.filter((t) => t.title.toLowerCase().includes(q.toLowerCase()) || q.length < 3 || true), via: 'mock' }))
+  } else if (path === '/api/video') {
+    const id = url.searchParams.get('videoId') || ''
+    const video = TRACKS.find((t) => t.videoId === id)
+    if (video) {
+      res.end(JSON.stringify({ ok: true, video }))
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: "Could not resolve that video's title." }))
+    }
   } else if (path === '/api/suggest') {
     const q = url.searchParams.get('q') || ''
     res.end(JSON.stringify({ ok: true, suggestions: TRACKS.slice(0, 3).map((t) => `${q} ${t.title}`.trim()) }))
@@ -148,8 +164,14 @@ createServer(async (req, res) => {
     res.end(JSON.stringify({ ok: true, message: 'Pick one below (mock).', kind: 'search', results: TRACKS.slice(0, 4) }))
   } else if (path === '/api/pick') {
     const data = JSON.parse(body || '{}')
-    state.queue.push({ title: data.title || 'Added track', duration: data.duration || 200, requester: 'tester', qid: `q-${Date.now()}`, uploader: data.uploader || '?', index: 0, from_auto: false })
-    res.end(JSON.stringify({ ok: true, message: `**Added** ${data.title || 'track'} to the queue.` }))
+    // Mirror the real bot: a pasted-link placeholder is resolved server-side.
+    let title = data.title || 'Added track'
+    if (isPlaceholderTitle(title, data.videoId)) {
+      const video = TRACKS.find((t) => t.videoId === data.videoId)
+      if (video) title = video.title
+    }
+    state.queue.push({ title, duration: data.duration || 200, requester: 'tester', qid: `q-${Date.now()}`, uploader: data.uploader || '?', index: 0, from_auto: false })
+    res.end(JSON.stringify({ ok: true, message: `**Added** ${title} to the queue.` }))
   } else {
     res.writeHead(404, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ ok: false, error: 'no such route (mock)' }))

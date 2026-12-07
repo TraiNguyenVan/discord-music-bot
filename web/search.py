@@ -34,6 +34,11 @@ DEFAULT_BACKENDS = [
 #   pipedapi.kavin.rocks (HTTP 525), pipedapi.reallyaweso.me (502),
 #   pipedapi.adminforge.de (301 -> homepage), pipedapi.leptons.xyz (502)
 
+# Metadata-only fallback: YouTube's own oEmbed endpoint is keyless, fast, and
+# far more durable than the Piped/Invidious ecosystem. It has no duration, so
+# it runs alongside the instance race rather than replacing it.
+OEMBED_BACKEND = {"url": "https://www.youtube.com/oembed", "kind": "oembed"}
+
 
 def _log(msg: str) -> None:
     print(f"[web-search] {msg}", flush=True)
@@ -212,6 +217,80 @@ async def server_search(query: str, session) -> tuple[list[dict], str]:
     results, via, _ = await _race(
         backends(), lambda b: _search_one(b, q, session), "search", f" q={q!r}")
     return results, via
+
+
+async def _meta_one(b: dict, video_id: str, session):
+    """Fetch one video's metadata from a Piped/Invidious/oEmbed backend."""
+    import aiohttp as _aiohttp
+
+    host = _host(b)
+    timeout = _aiohttp.ClientTimeout(total=8)
+    try:
+        if b["kind"] == "oembed":
+            async with session.get(
+                b["url"],
+                params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"},
+                timeout=timeout,
+            ) as resp:
+                if resp.status != 200:
+                    return b, None, f"{host}=HTTP{resp.status}"
+                data = await resp.json()
+            title = str(data.get("title") or "").strip()
+            if not title:
+                return b, None, f"{host}=no title"
+            return b, [{
+                "videoId": video_id,
+                "title": title[:200],
+                "uploader": str(data.get("author_name") or "?")[:200],
+                "duration": 0,
+                # oEmbed returns hqdefault; keep the stable per-id URL anyway
+                "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            }], ""
+
+        if b["kind"] == "invidious":
+            url = f"{b['url']}/api/v1/videos/{video_id}"
+        else:
+            url = f"{b['url']}/streams/{video_id}"
+        async with session.get(url, timeout=timeout) as resp:
+            if resp.status != 200:
+                return b, None, f"{host}=HTTP{resp.status}"
+            data = await resp.json()
+        if not isinstance(data, dict):
+            return b, None, f"{host}=bad body"
+        title = str(data.get("title") or "").strip()
+        if not title:
+            return b, None, f"{host}=no title"
+        try:
+            dur = int(data.get("duration") or data.get("lengthSeconds") or 0)
+        except (TypeError, ValueError):
+            dur = 0
+        return b, [{
+            "videoId": video_id,
+            "title": title[:200],
+            "uploader": str(data.get("uploader") or data.get("author") or "?")[:200],
+            "duration": max(0, dur),
+            "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        }], ""
+    except Exception as e:  # noqa: BLE001 — one dead backend must not sink the race
+        return b, None, f"{host}={type(e).__name__}"
+
+
+async def server_video(video_id: str, session) -> dict | None:
+    """Resolve one video's title/uploader/duration (pasted-link metadata).
+
+    Races the search instances AND YouTube oEmbed, so a pasted link still gets
+    its real title when every Piped/Invidious instance is down.
+    """
+    import re as _re
+
+    if not _re.match(r"^[A-Za-z0-9_-]{11}$", video_id or ""):
+        return None
+    results, _via, _ = await _race(
+        [*backends(), OEMBED_BACKEND],
+        lambda b: _meta_one(b, video_id, session),
+        "video", f" vid={video_id}",
+    )
+    return results[0] if results else None
 
 
 async def server_related(video_id: str, session) -> tuple[list[dict], str]:
