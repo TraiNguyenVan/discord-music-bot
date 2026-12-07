@@ -83,10 +83,16 @@ def build_app(cog) -> web.Application:
     async def search_proxy(req):
         import aiohttp as _aiohttp
 
+        from cogs.urlguard import USER_MESSAGE, is_allowed_url, looks_like_url
+
         from .search import server_search
         q = (req.query.get("q", "") or "").strip()
         if not q:
             return web.json_response({"ok": False, "error": "Empty query."}, status=400)
+        # This route is unauthenticated and falls back to yt-dlp below: never let
+        # a non-YouTube URL reach the public search backends or yt-dlp (SSRF).
+        if looks_like_url(q) and not is_allowed_url(q):
+            return web.json_response({"ok": False, "error": USER_MESSAGE}, status=400)
         async with _aiohttp.ClientSession() as session:
             results, via = await server_search(q, session)
         if not results and _yt_fallback_on():

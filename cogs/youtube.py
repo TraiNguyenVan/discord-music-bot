@@ -2,6 +2,14 @@ import os
 
 COOKIE_FILE = "cookies.txt"
 
+# yt-dlp ships hundreds of extractors, including a generic one that fetches ANY
+# URL it is given (SSRF into the LAN / docker network / cloud metadata). The bot
+# only ever needs YouTube (watch, playlist/mix, search, music.youtube.com), so
+# restrict yt-dlp to the extractors whose name starts with "youtube". This is the
+# backstop behind cogs/urlguard.py: a URL that slips past the host allowlist is
+# still never fetched.
+ALLOWED_EXTRACTORS = ["youtube.*"]
+
 
 def _force_ipv4() -> bool:
     return os.getenv("YDL_FORCE_IPV4", "true").lower() in ("1", "true", "yes")
@@ -28,6 +36,7 @@ def get_ydl_opts(
         "nocheckcertificate": True,
         "ignoreerrors": False,
         "default_search": "ytsearch",
+        "allowed_extractors": ALLOWED_EXTRACTORS,
         "extract_flat": False,
         "socket_timeout": 30,
         "retries": 3,

@@ -13,6 +13,7 @@ import yt_dlp
 from discord import app_commands
 from discord.ext import commands
 
+from .urlguard import require_allowed
 from .youtube import FFMPEG_BEFORE, FFMPEG_OPTIONS, get_ydl_opts
 from recommender.client import RecommenderClient
 
@@ -1573,6 +1574,10 @@ class Music(commands.Cog):
         playlist_start: int = 1,
         playlist_end: int = 25,
     ) -> list[dict]:
+        # SSRF guard: a link must be a YouTube URL (plain text is a search).
+        # Single choke point for every yt-dlp call; cogs/youtube.py restricts
+        # yt-dlp's extractors as the second layer.
+        query = require_allowed(query)
         opts = get_ydl_opts(
             playlist=playlist,
             search_n=search_n,
@@ -2324,7 +2329,9 @@ class Music(commands.Cog):
         - text -> flat listing top-5 for a fast pick list; stream URL
           lazy-resolved only after the user picks a number
         """
-        q = query.strip()
+        # Refuse non-YouTube links up front (user-facing UnsupportedSource) so the
+        # radio-mix / playlist / single-URL branches below only ever see YouTube.
+        q = require_allowed(query)
         if _is_url(q) and ("list=" in q or "start_radio=" in q):
             if _is_radio_mix(q):
                 # A radio mix URL is a single copied video plus a generated feed;
