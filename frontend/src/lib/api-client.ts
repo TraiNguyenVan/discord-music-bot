@@ -9,6 +9,7 @@ import type {
   SearchResponse,
   SessionInfo,
   SuggestResponse,
+  VideoResponse,
 } from '../types/api'
 import type { ControlAction, ControlParams } from '../types/music'
 import { ApiError, ExpiredSessionError, NetworkError } from './errors'
@@ -125,6 +126,11 @@ export class ApiClient {
 
   related(videoId: string): Promise<SearchResponse> {
     return this.get<SearchResponse>('/api/related', { videoId })
+  }
+
+  /** Resolve a pasted link's real title/uploader (no search needed). */
+  video(videoId: string): Promise<VideoResponse> {
+    return this.get<VideoResponse>('/api/video', { videoId })
   }
 
   now(): Promise<NowResponse> {

@@ -1336,6 +1336,32 @@ async def s26_auto_depth(h):
     h.cleanup(guild)
 
 
+async def s27_pasted_title_adoption(h):
+    header("S27 — a pasted-link placeholder title is replaced on deep resolve")
+    guild, member = h.fresh()
+    vid = "PasteMeta01"
+    h.db.videos[vid] = {
+        **SimDB._flat(vid, "Real Song Title", uploader="Real Channel"),
+        "url": f"http://stream/{vid}",
+    }
+    track = Track(
+        title=f"YouTube video {vid}",
+        webpage_url=f"https://www.youtube.com/watch?v={vid}",
+        stream_url=f"https://www.youtube.com/watch?v={vid}",
+        duration=0,
+        thumbnail=None,
+        uploader="?",
+        requester=member.display_name,
+        requester_id=member.id,
+        needs_resolve=True,
+    )
+    ok = await h.cog._ensure_stream(track)
+    report("S27: deep resolve replaces the placeholder with the real title + uploader",
+           ok and track.title == "Real Song Title" and track.uploader == "Real Channel",
+           f"ok={ok} title={track.title!r} uploader={track.uploader!r}")
+    h.cleanup(guild)
+
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
@@ -1376,6 +1402,7 @@ async def main():
         s24_notthis,
         s25_seed_lineage,
         s26_auto_depth,
+        s27_pasted_title_adoption,
     ]
     try:
         for sc in scenarios:

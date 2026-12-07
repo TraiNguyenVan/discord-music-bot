@@ -10,6 +10,7 @@ resolves it for voice playback.
 
 from __future__ import annotations
 
+import asyncio as _asyncio
 import os
 import re
 import time
@@ -37,6 +38,46 @@ def _session_valid(cog, token: str):
         return None
     sess["last_heartbeat"] = time.time()
     return sess
+
+
+def _placeholder_title(title: str, video_id: str) -> bool:
+    """True when the title is the picker's pasted-link placeholder (no real
+    metadata resolved yet) — never let that reach the queue."""
+    t = (title or "").strip().lower()
+    return not t or t == "unknown title" or t == f"youtube video {video_id}".lower()
+
+
+async def _resolve_pick_meta(cog, video_id: str) -> dict | None:
+    """Best-effort metadata for a pasted link: fast public/oEmbed race first,
+    then the bot's deep yt-dlp resolve. Never raises."""
+    import aiohttp as _aiohttp
+
+    from .search import server_video
+    try:
+        async with _aiohttp.ClientSession() as session:
+            meta = await _asyncio.wait_for(server_video(video_id, session), 8)
+        if meta:
+            return meta
+    except Exception as e:  # noqa: BLE001
+        print(f"[web] /api/video public backends failed: {type(e).__name__}", flush=True)
+    if not _yt_fallback_on():
+        return None
+    try:
+        infos = await cog._extract(f"https://www.youtube.com/watch?v={video_id}")
+        d = infos[0] if infos else {}
+        if d.get("title"):
+            thumbs = d.get("thumbnails") or []
+            thumb = thumbs[-1].get("url") if thumbs else d.get("thumbnail")
+            return {
+                "videoId": video_id,
+                "title": str(d["title"])[:200],
+                "uploader": str(d.get("channel") or d.get("uploader") or "?")[:200],
+                "duration": int(d.get("duration") or 0),
+                "thumbnail": thumb or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            }
+    except Exception as e:  # noqa: BLE001
+        print(f"[web] /api/video yt-dlp fallback failed: {type(e).__name__}", flush=True)
+    return None
 
 
 def build_app(cog) -> web.Application:
@@ -234,18 +275,50 @@ def build_app(cog) -> web.Application:
             return web.json_response({"ok": False, "error": "Link expired. Run /music mode:web again."}, status=403)
         if not VIDEO_ID_RE.match(video_id):
             return web.json_response({"ok": False, "error": "Invalid videoId."}, status=400)
+        title = str(data.get("title", "") or "").strip()[:200]
+        uploader = str(data.get("uploader", "") or "?")[:200]
+        try:
+            duration = int(data.get("duration", 0) or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        thumbnail = str(data.get("thumbnail", "") or "")[:500]
+        if _placeholder_title(title, video_id):
+            # Safety net for a stale/offline picker: resolve the real metadata
+            # here so the queue never shows "YouTube video <id>".
+            meta = await _resolve_pick_meta(cog, video_id)
+            if meta:
+                title = str(meta.get("title") or title)[:200]
+                uploader = str(meta.get("uploader") or uploader)[:200]
+                duration = int(meta.get("duration") or duration)
+                thumbnail = str(meta.get("thumbnail") or thumbnail)[:500]
         ok, msg = await cog.queue_client_pick(
             sess["guild_id"],
             sess["user_id"],
             {
                 "video_id": video_id,
-                "title": str(data.get("title", "") or "Unknown title")[:200],
-                "uploader": str(data.get("uploader", "") or "?")[:200],
-                "duration": int(data.get("duration", 0) or 0),
-                "thumbnail": str(data.get("thumbnail", "") or "")[:500],
+                "title": title or "Unknown title",
+                "uploader": uploader,
+                "duration": duration,
+                "thumbnail": thumbnail,
             },
         )
         return web.json_response({"ok": ok, "message": msg}, status=200 if ok else 400)
+
+    async def video_info(req):
+        token = req.query.get("token", "")
+        sess = _session_valid(cog, token)
+        if not sess:
+            return web.json_response({"ok": False, "error": "Link expired. Run /music mode:web again."}, status=403)
+        video_id = (req.query.get("videoId", "") or "").strip()
+        if not VIDEO_ID_RE.match(video_id):
+            return web.json_response({"ok": False, "error": "Invalid videoId."}, status=400)
+        meta = await _resolve_pick_meta(cog, video_id)
+        if not meta:
+            return web.json_response(
+                {"ok": False, "error": "Could not resolve that video's title — the queue will keep the link ID."},
+                status=404,
+            )
+        return web.json_response({"ok": True, "video": meta})
 
     app.router.add_get("/healthz", health)
     app.router.add_get("/pick", pick_page)
@@ -254,6 +327,7 @@ def build_app(cog) -> web.Application:
     app.router.add_get("/api/session", session_info)
     app.router.add_get("/api/config", search_config)
     app.router.add_get("/api/search", search_proxy)
+    app.router.add_get("/api/video", video_info)
     app.router.add_get("/api/now", now_state)
     app.router.add_get("/api/related", related)
     app.router.add_get("/api/suggest", suggest)

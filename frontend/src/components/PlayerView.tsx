@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ApiClient } from '../lib/api-client'
 import { ExpiredSessionError, errorMessage } from '../lib/errors'
-import { backendsFromConfig, DEFAULT_SEARCH_BACKENDS, raceRelated } from '../lib/search'
+import { backendsFromConfig, DEFAULT_SEARCH_BACKENDS, isPlaceholderTitle, raceRelated } from '../lib/search'
 import type { SearchResult } from '../types/api'
 import type { ControlAction } from '../types/music'
 import type { SessionInfo } from '../types/api'
@@ -141,8 +141,21 @@ export function PlayerView({ client, session, onExpired }: PlayerViewProps) {
     (meta: SearchResult) => {
       audition.preview(meta)
       void loadRelated(meta.videoId)
+      // A pasted link only has a placeholder title. Resolve the real metadata
+      // on the bot and enrich the preview before the user queues it.
+      if (!isPlaceholderTitle(meta.title, meta.videoId)) return
+      void client
+        .video(meta.videoId)
+        .then((res) => {
+          const v = res.video
+          if (!v?.title) return
+          audition.enrich({ ...meta, ...v, videoId: meta.videoId })
+        })
+        .catch(() => {
+          // Best-effort: the embed and the bot's queue-time resolve still fix it.
+        })
     },
-    [audition.preview, loadRelated],
+    [audition.preview, audition.enrich, client, loadRelated],
   )
 
   const addTrack = useCallback(
