@@ -1,5 +1,5 @@
-/** Music-domain types mirroring the backend payloads traced in Checkpoint 1
- * (web/server.py + cogs/music.py). Field names are the exact wire format. */
+/** Music-domain types matching the backend payloads in web/server.py and
+ * cogs/music.py. Field names follow the wire format. */
 
 export type LoopMode = 'off' | 'track' | 'queue'
 
@@ -50,7 +50,7 @@ export interface NowState {
   elapsed?: number
 }
 
-/** All /api/control actions accepted by web_control (verified in Checkpoint 1). */
+/** All /api/control actions accepted by web_control. */
 export type ControlAction =
   | 'toggle'
   | 'pause'

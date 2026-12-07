@@ -1,4 +1,4 @@
-/** Shared display helpers mirrored from the legacy picker (web/pick.html). */
+/** Shared display helpers for search results, queue rows, and status messages. */
 
 // No emoji ever reaches the interface — not ours, not the bot's, not YouTube's.
 const EMOJI_RE = /[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu

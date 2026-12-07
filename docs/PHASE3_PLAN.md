@@ -1,4 +1,4 @@
-# Phase 3 — Smarter autoplay: learning, ranking, UX
+# Phase 3 — Smarter autoplay: shipped implementation notes
 
 > Status: **shipped, all of it.** The core (P4 skip-weighted reputation, P5
 > explore/exploit, P6 survivor ranking) runs as the standalone `recommender/`
@@ -7,8 +7,8 @@
 > the bot + web picker: every item landed with a scenario in the
 > `tests/queue_sim.py` harness (S19–S26).
 >
-> This doc is the record of what the phase added and how to test it. The
-> "later ideas" at the bottom are the only unshipped parts.
+> This document records the shipped design, implementation, and test scenarios.
+> The non-goals section records decisions that remain out of scope.
 
 ## Current architecture (phases 1–2 + recommender core, shipped)
 
@@ -48,14 +48,15 @@
    danger button `music:notthis`, the web picker's red Ban button in the
    mode cluster, and the `notthis` web action):
    - skips the current track (the skip event feeds P4 across restarts),
-   - bans its channel from autoplay **suggestions** for the session
+   - filters its channel from autoplay **suggestions** while the guild's
+     music state remains in memory, including after `/stop` and `/leave`
      (`st.uploader_ban` hard-dropped in `_filter_auto_candidates` — manual
      adds still work, like `played_ids`),
    - sweeps that channel's queued autoplay tracks (each counts as a skip,
      same rule as `/remove`; user picks are never touched),
    - tops the buffer back up. No confirm dialog: nothing user-authored is
-     destroyed, the ban is session-scoped, and the visible state change
-     (skip + sweep) is the feedback. → S24
+     destroyed, the filter lasts while the music cog remains loaded, and the
+     visible state change (skip + sweep) is the feedback. → S24
 2. **Seed lineage** (`Track.seeded_from`, stamped by
    `_filter_auto_candidates` with the seed's title — the *explored* seed
    when P5 swaps it): rendered as `— 🔮 Autoplay (mix of "Song B")` in
@@ -77,14 +78,15 @@
   privacy design (docs/RECOMMENDER.md) deliberately avoids.
 - Two "revisit later" ideas were closed by the shipped design and dropped:
   multi-seed blending (P5 exploration + dry-rotation already diversify
-  seeding, at half the fetch cost) and weighted not-this events (one press
-  already lands one skip per swept track, which crosses the hard-drop
-  threshold in a single press).
+  seeding, at half the fetch cost) and weighted not-this events. The action
+  filters the uploader immediately in guild memory and records a skip for
+  the current track and each swept autoplay track. Persistent ranking still
+  depends on the room's accumulated play and skip history.
 
 ## How to test
 
 Harness: `tests/queue_sim.py` — every queue/autoplay change lands with a
-scenario there. Phase 3's scenarios:
+scenario there. Phase 3's shipped scenarios:
 
 - **S19** telemetry: pick/play/skip/remove events reach the service, one per
   interaction, nothing double-fired.

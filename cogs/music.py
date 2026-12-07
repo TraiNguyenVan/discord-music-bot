@@ -178,7 +178,8 @@ class GuildState:
     guild_id: int = 0  # stamped by Music.state() — event hooks need it without extra plumbing
     fill_count: int = 0  # successful autoplay fills — ticks the explore/exploit clock (P5)
     auto_target: int = AUTO_BUFFER_TARGET  # buffer depth knob (AUTO_MODES values)
-    uploader_ban: set[str] = field(default_factory=set)  # 🚫 not-this session bans (autoplay suggestions only)
+    # The filter lasts until this guild state is discarded.
+    uploader_ban: set[str] = field(default_factory=set)  # autoplay suggestions only
 
     @property
     def qtotal(self) -> int:
@@ -1908,8 +1909,8 @@ class Music(commands.Cog):
                                 seed_id: str | None, seed_title: str = "") -> list[Track]:
         """The one dedupe gate for every autoplay-path addition: drops the
         seed itself, anything already queued, anything played/skipped/removed
-        this session, intra-batch duplicates, and anything from a channel
-        the room banned with 🚫 not-this this session. Surviving tracks are
+        while this guild state is loaded, intra-batch duplicates, and anything
+        from a channel filtered by 🚫 not-this. Surviving tracks are
         stamped with the seed's title — the lineage /queue and the web picker
         show (plan §UX: seed lineage)."""
         bot_user = self.bot.user
@@ -2432,8 +2433,9 @@ class Music(commands.Cog):
     async def _do_notthis(self, guild: discord.Guild, member) -> str:
         """🚫 Nothing like this (plan §UX): the room rejects what's playing.
         One press = four effects —
-          1. bans the current track's channel from autoplay SUGGESTIONS for
-             this session (manual adds still work, like played_ids),
+          1. filters the current track's channel from autoplay SUGGESTIONS
+             while this guild state is loaded (manual adds still work,
+             like played_ids),
           2. sweeps that channel's tracks already sitting in the autoplay
              buffer (each counts as a skip for the recommender, same rule
              as /remove of an autoplay track),
@@ -2468,7 +2470,7 @@ class Music(commands.Cog):
         self._autoplay_check(guild.id, "notthis")
         if not known:
             return msg
-        note = f"🚫 Not this — no more from **{uploader}** this session."
+        note = f"🚫 Not this — no more from **{uploader}** while the bot is running."
         if swept:
             note += f" (swept {swept} queued track{'s' if swept != 1 else ''})"
         return note

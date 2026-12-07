@@ -32,8 +32,8 @@ function bodyErrorMessage(body: unknown): string | null {
 }
 
 /**
- * The single typed gateway to the aiohttp backend (contracts verified in
- * Checkpoint 1). Components must go through this client, never `fetch`.
+ * The single typed gateway to the aiohttp backend. Components use this
+ * client for bot API requests, while public search providers use direct fetch.
  *
  * Token placement follows the backend: query string on GET, JSON body on POST.
  * HTTP 403 always means the session token is invalid/expired and is raised as

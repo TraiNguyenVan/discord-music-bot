@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 # P4 — skip-weighted uploader reputation (plan §P4)
 MIN_SAMPLE = 2          # ignore the ratio until plays + skips reaches this
-SKIP_RATIO_DEMOTE = 0.6  # demote to the back of the list above this
+SKIP_RATIO_DEMOTE = 0.6  # apply uploader demotion after content-fit penalties
 SKIP_RATIO_DROP = 0.9    # hard-drop above this …
 SKIP_DROP_MIN = 3        # … but only with at least this many skips
 
@@ -170,8 +170,9 @@ class Engine:
     def _sort_key(c: dict, room_long: bool, demote: bool) -> tuple:
         """One comparator for the whole rank pass (plan §P6 + P4 fold).
         Lower sorts first; Python's stable sort preserves YouTube order
-        for ties. Junk (lives / compilations) outranks nothing; demoted
-        uploaders rank behind every healthy candidate."""
+        for ties. Live and duration penalties precede uploader demotion,
+        so a demoted uploader can still rank ahead of a live or poor-fit
+        track from a healthy uploader."""
         live = 1 if c.get("live_status") in LIVE_STATUSES else 0
         dur = int(c.get("duration") or 0)
         if room_long:

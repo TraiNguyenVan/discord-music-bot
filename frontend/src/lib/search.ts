@@ -1,11 +1,11 @@
 import type { SearchBackend, SearchResult } from '../types/api'
 
 /**
- * Browser-direct search providers (mirrors the legacy picker's discovery
- * slice). Every Piped/Invidious instance is raced in parallel — one provider
- * die-off can't kill search — and the bot's `/api/search` proxy is only the
- * fallback when all of them fail. These requests intentionally bypass the
- * ApiClient: they talk to third-party instances, not to the bot.
+ * Browser-direct search providers. Every Piped/Invidious instance is raced
+ * in parallel, so one provider outage can't kill search. The bot's
+ * `/api/search` proxy is the fallback when all of them fail. These requests
+ * intentionally bypass the ApiClient because they talk to third-party
+ * instances, not to the bot.
  */
 
 /** Backends used until /api/config answers (the legacy defaults). */

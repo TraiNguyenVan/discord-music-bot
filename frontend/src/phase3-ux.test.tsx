@@ -166,7 +166,7 @@ describe('Phase 3 UX — lineage, not-this, depth knob', () => {
       '/api/control': () =>
         jsonResponse(200, {
           ok: true,
-          message: '🚫 Not this — no more from Test Uploader this session.',
+          message: '🚫 Not this — no more from Test Uploader while the bot is running.',
           now: NOW_PLAYING,
         }),
     })

@@ -1,10 +1,11 @@
 """Sidecar web UI: picker + player control panel.
 
 The browser frontend (frontend/, React + TypeScript) is built to
-frontend/dist and served here at /pick; it talks to the /api/* routes
-below. The bot only receives {videoId + metadata} via POST /api/pick and
-does a single deep yt-dlp resolve for voice. This keeps search/listing
-load off the bot's egress IP.
+frontend/dist and served here at /pick. It searches public backends directly,
+then falls back to the /api/* routes below when needed. The bot can proxy
+search and related-track requests, with yt-dlp as a last resort. Adding a
+selected result sends its video ID and metadata to /api/pick, where the bot
+resolves it for voice playback.
 """
 
 from __future__ import annotations

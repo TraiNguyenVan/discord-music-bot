@@ -6,12 +6,13 @@ autoplay fills. It implements the core of `docs/PHASE3_PLAN.md`:
 
 | Plan item | What landed |
 |---|---|
-| **P4** skip-weighted reputation | play/skip/pick events → per-uploader skip ratio; demote → back of the list, burned → hard-drop. Video-level: a skipped track is not re-suggested for a week, a heard one for 12h. |
+| **P4** skip-weighted reputation | Play and skip events shape each uploader's skip ratio. Ratios above 60% demote; ratios above 90% with at least 3 skips hard-drop. Skipped videos are excluded for a week and played videos for 12 hours. |
 | **P5** explore/exploit seeding | 4 of 5 fills exploit the freshest seed; every 5th fill seeds from a random past user pick (≥2 qualifying picks required, dry seeds excluded). |
-| **P6** survivor ranking | one comparator per fill: demote lives and >900s compilations (unless the room plays long content — avg ≥600s), demote skip-ratio'd uploaders, prefer Topic/VEVO/official channels and 60–720s songs. |
+| **P6** survivor ranking | Penalize live streams and long compilations (unless the room plays long content, with a recent average ≥600s), apply uploader demotion after live and duration-fit penalties, then prefer official channels and longer durations. |
 
-The UX items (🚫 nothing-like-this button, seed lineage, buffer knob) are
-still planned — see the plan's "UX" section.
+The shipped UX includes the 🚫 **Nothing like this** action, seed lineage in
+queue rows, and a buffer-depth control. The uploader filter lasts while the
+guild's music state remains in memory, including across `/stop` and `/leave`.
 
 ## Architecture
 
@@ -41,9 +42,10 @@ explicit "no" is the strongest signal the room can send.
   empty), the client backs off 60s and every caller falls back to exactly
   the pre-Phase-3 autoplay behavior. A dead recommender is never an
   autoplay outage.
-- The engine is a single comparator, not a pipeline: burned uploaders drop
-  out first, then junk penalties, then uploader demotion, then official-
-  channel preference, then longer durations; Python's stable sort keeps
+- Ranking checks recent video exclusions first. It then prioritizes live
+  status and duration fit, uploader demotion, official-channel preference,
+  and duration. Duration and live penalties can place a healthy uploader's
+  track after a demoted uploader's track. Python's stable sort keeps
   YouTube's order for ties.
 
 ## API

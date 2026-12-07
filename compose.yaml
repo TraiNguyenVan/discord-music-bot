@@ -14,7 +14,8 @@ services:
     dns:
       - 172.19.0.1
       - 1.1.1.1
-    # cookies.txt is read from the project dir if present (see .env.example)
+    # Optional yt-dlp cookies for local runs. The Docker image excludes this
+    # file, so container runs need a separate mount if cookies are required.
     # picker web UI (/music mode:web) — map WEB_PORT so browsers can reach /pick
     ports:
       - "${WEB_PORT:-8765}:${WEB_PORT:-8765}"
